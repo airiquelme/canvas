@@ -180,7 +180,7 @@ export function createFramePlanner() {
       if (s.pieces && s.pieces.length) {
         for (const p of s.pieces) {
           entries.push({ kind: 0, p, gid: pix && s.o.kind === 'patch' ? groundId(s, p) : -1 });
-          if (p.crescents) for (const c of p.crescents) if (Math.hypot(c.dx, c.dy) >= 0.05) entries.push({ kind: 1, p, c });
+          if (p.crescents) for (const c of p.crescents) if (c.self === false || Math.hypot(c.dx, c.dy) >= 0.05) entries.push({ kind: 1, p, c });
         }
         F.stats.drawn++;
         s.o.drawnFrame = F.frameNo;
@@ -221,8 +221,10 @@ export function createFramePlanner() {
       if (E.kind === 0) place(fillOcc, fillGroups, E.box, k, E.p.alpha !== undefined && E.p.alpha < 1);
       else {
         // a crescent's moved shape: the piece moved by dx, dy, plus its `also` shapes (a joined neighbor, each moved by its own shift)
-        E.mbox = shiftBox(E.box, E.c.dx, E.c.dy);
-        if (E.c.also) for (const a of E.c.also) { a.T = triOf(a.p); E.mbox = unionBox(E.mbox, shiftBox(boxOf(a.T, a.p.M), a.dx, a.dy)); }
+        // (self: false: the piece itself is not in it, only its `also` shapes)
+        E.mbox = E.c.self === false ? null : shiftBox(E.box, E.c.dx, E.c.dy);
+        if (E.c.also) for (const a of E.c.also) { a.T = triOf(a.p); const b = shiftBox(boxOf(a.T, a.p.M), a.dx, a.dy); E.mbox = E.mbox ? unionBox(E.mbox, b) : b; }
+        if (!E.mbox) E.mbox = E.box;
         place(cresOcc, cresGroups, unionBox(E.box, E.mbox), k);
       }
     }
@@ -237,7 +239,7 @@ export function createFramePlanner() {
     const crescents = cresGroups.map((list) => {
       const G = {};
       G.shapes = range(sSink, () => { for (const k of list) pushTris(entries[k].T.tris, entries[k].p.M); });
-      G.moved = range(sSink, () => { for (const k of list) { const E = entries[k]; pushTris(E.T.tris, E.p.M, E.c.dx, E.c.dy); if (E.c.also) for (const a of E.c.also) pushTris(a.T.tris, a.p.M, a.dx, a.dy); } });
+      G.moved = range(sSink, () => { for (const k of list) { const E = entries[k]; if (E.c.self !== false) pushTris(E.T.tris, E.p.M, E.c.dx, E.c.dy); if (E.c.also) for (const a of E.c.also) pushTris(a.T.tris, a.p.M, a.dx, a.dy); } });
       G.movedBoxes = range(cSink, () => { for (const k of list) { const E = entries[k]; pushBox(unionBox(E.box, E.mbox), 0, BLACK); } });
       G.boxes = range(cSink, () => { for (const k of list) pushBox(entries[k].box, zOf(k), rgbOf(entries[k].c.color)); });
       return G;

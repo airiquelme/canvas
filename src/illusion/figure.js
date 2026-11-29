@@ -16,6 +16,9 @@ import { outlineRuns } from './marks.js';
 import { LINE_PX } from '../config.js';
 
 export const SKIN = '#eac4a5';
+// the torso's color, for now light blue (a debug aid: it shows the torso apart from the limbs, the head and the neck; SKIN to
+// undo). The parts are drawn as layers by it (illusionRender.js, flat bodies): the parts behind it, it, the parts in front.
+export const TORSO_COLOR = '#9fd4f2';
 const STICK = 0.018;   // the joints' balls' radius at the elbows, shoulders and ankles, in body heights (the head's top at 1)
 // PROPORTIONS, in body heights, from anthropometric tables (Drillis & Contini, as in Winter's Biomechanics): standing, the ankle at
 // 0.039, knee 0.285, hip joint 0.53, shoulder joint 0.818, the neck's base (C7) 0.83, the head's center 0.935; thigh 0.245, shank
@@ -143,7 +146,24 @@ const CLAVICLE = [
 // toward the cut's middle) from where the straight run from the armpit meets it flush (the tangent from the armpit's point, on the
 // outer side) round under it to where it goes into the ribcage (toward the sternum); the run from the armpit is `steps` points.
 // (`through` and `sink` per form: CHEST[form].under)
+// the breast's outline line (CHEST.female.under.contour) runs where the surface on the outline faces down the body by more than
+// LOWER (the cosine with the body's down): seen from above it shrinks away (the fold under the breast is out of sight)
+const LOWER = 0.15;
 const ARMPIT = { up: -0.016, fwd: 0.004, side: -0.006, normal: { fwd: 0.7, out: 0.7, up: -0.2 }, steps: 3 };
+// the GROIN LINES (marks: the inguinal creases, the "V" of the lower belly, also called the iliac furrows or Adonis belt): per
+// side ONE line from beside the groin up and out along the thigh's border with the pelvis (the CREASE where the thigh's egg comes
+// out of the pelvis's ovoid in front, found on the posed bodies: it follows the thigh as it swings), then a little PAST the thigh,
+// on up the pelvis toward the hip bone's front point. `from` / `to`: the crease's stretch, by distance from the middle (body
+// heights; the thigh's axis is near HIP_W); `steps`: crease points; `past`: the run beyond it (body heights, on along the
+// crease's direction at its end, turned `lift` radians up); `sink`: drawn that far under the skin (body heights)
+const GROIN = { from: 0.012, to: 0.034, steps: 4, past: 0.03, lift: 0.1, sink: 0.001 };
+// the BUTTOCKS' LINES (marks, the same at the back): per side the crease where the buttock (GLUTE's ellipsoid) comes out of the
+// pelvis behind, from beside the cleft up and out, then a little past it (the same terms as GROIN)
+const GLUTE_LINE = { from: 0.005, to: 0.028, steps: 4, past: 0.02, lift: 0.1, sink: 0.001 };
+// the LEG'S BORDER (with the torso: its color ends there, illusionRender.js): per side one closed run on the skin from the groin
+// line's inner end along it, over the hip (HIP_BORDER.steps points, round the side at the heights between the lines' outer ends)
+// and back along the buttock's line to its inner end
+const HIP_BORDER = { steps: 7 };
 const HEAD_OV = { up: 0.01, back: 0.005, A1: 0.075, A2: 0.058, Bw: 0.0435, Bn: 0.055 };
 const NECK_EGG = { at: 0.04, B: 0.028 }, NECK_R = 0.024;
 const GLUTE = { back: 0.025, down: 0.035, in: 0.008, depth: 0.036, height: 0.048, width: 0.042, tilt: -0.3, toPelvis: 0.04, toThigh: 0.035, foldOpen: 1.2 };
@@ -194,6 +214,8 @@ function makeFigure(h, extra, form = {}) {
         return [filletSides(b, sides[i], dS), filletSides(b, chest, dX)];
       }));
   });
+  // (the layers' test, illusionRender.js: `torso` marks it; `depthR`: a part's depth toward the eye from its axis, for the test)
+  Object.assign(torso, { fill: TORSO_COLOR, torso: true, depthR: 0.045 * h });
   const headOv = ovoid(HEAD_OV, null);
   const head = own(0.038 * h, 0.038 * h, 0.08 * h, ovoidOut(headOv));
   const neck = egg(NECK_EGG, NECK_R * h);
@@ -209,6 +231,7 @@ function makeFigure(h, extra, form = {}) {
     return loops(thigh, glute, filletSides(thigh, glute, GLUTE.toThigh * folds[i] * px), filletSides(pelvis, glute, GLUTE.toPelvis * px), filletSides(pelvis, thigh, THIGH_EGG.toPelvis * px));
   };
   const legs = [0, 1].map((i) => [own(HIP_R * h, KNEE_R * h, 0.12 * h, thighOut(i)), egg(SHIN_EGG, KNEE_R * h, r)]);
+  for (const [thigh] of legs) Object.assign(thigh, { depthR: THIGH_EGG.B * h, hips: true });   // (hips: with the torso, one shape split by the legs' borders)
   const fore = [0, 1].map(() => ovoid(FOREFOOT, { c: null, r })), heels = [0, 1].map(() => ({ C: v0(), axes: [] })), outs = [0, 1].map(() => ({ C: v0(), axes: [] }));
   const ankleBall = (i) => ({ C: fore[i].ball.c, axes: [[{ x: 1, y: 0, z: 0 }, r], [{ x: 0, y: 1, z: 0 }, r], [{ x: 0, y: 0, z: 1 }, r]] });
   const feet = [0, 1].map((i) => ({ ...own(r, FOREFOOT.Bn * 0.9 * h, 0.075 * h, (pr, g) => loops(ovoidOut(fore[i])(pr, g),
@@ -374,10 +397,21 @@ function makeFigure(h, extra, form = {}) {
       S.mounds.forEach((L, i) => {
         const C = moundJ[i], F = upper.facing[i];
         if (!L.length || F.x * (eye.x - C.x) + F.y * (eye.y - C.y) + F.z * (eye.z - C.z) <= 0) return;
-        const c = pr.projectPoint(C), u = pr.projectPoint(upper.above[i]), ux = u.x - c.x, uy = u.y - c.y;
+        // its LOWER part: where the surface at the outline faces down the body. That surface's normal is the normal of the plane
+        // through the eye tangent to the mound there (camera space: the plane holding the rays through p and on along the outline),
+        // so it needs no 3D point. (Taking the lower half on screen, along the body's up projected, flipped seen from straight
+        // above, where the up projects to almost nothing: the line jumped to the far edge.)
+        const Cc = pr.toCamera(C), Ac = pr.toCamera(upper.above[i]), Uc = { x: Ac.x - Cc.x, y: Ac.y - Cc.y, z: Ac.z - Cc.z };
+        const P = pr.persp, ray = (x, y) => ({ x: (x - P.cx) / P.s, y: -(y - P.cy) / P.s, z: 1 });
+        const lower = (p, n) => {
+          const d0 = ray(p.x, p.y), d1 = ray(p.x - n.y, p.y + n.x), dn = ray(p.x + n.x, p.y + n.y);
+          let N = { x: d0.y * d1.z - d0.z * d1.y, y: d0.z * d1.x - d0.x * d1.z, z: d0.x * d1.y - d0.y * d1.x };
+          if (N.x * (dn.x - d0.x) + N.y * (dn.y - d0.y) + N.z * (dn.z - d0.z) < 0) N = { x: -N.x, y: -N.y, z: -N.z };   // (outward)
+          return N.x * Uc.x + N.y * Uc.y + N.z * Uc.z < -LOWER * Math.hypot(N.x, N.y, N.z) * Math.hypot(Uc.x, Uc.y, Uc.z);
+        };
         const j = 1 - i, front = M[j] && depth[j] < depth[i] ? M[j] : null;   // (the other mound, when nearer: it may cover this one)
         runs.push(...outlineRuns(L, (p, n) => {
-          if ((p.x - c.x) * ux + (p.y - c.y) * uy > 0) return false;   // (its lower half only)
+          if (!lower(p, n)) return false;   // (its lower part only)
           return !front || !insideConvex(front, { x: p.x - n.x * inset, y: p.y - n.y * inset });
         }, M[i], inset));
       });
@@ -429,6 +463,105 @@ function makeFigure(h, extra, form = {}) {
       }
       body.marks.push({ pts, normals, front: { ...ch.F } });   // (seen only from the chest's front half)
     });
+    body.marks.push(...groinLines(F, U, S, hipMid, pelvisOv));
+  };
+  // the GROIN LINES (GROIN) and the BUTTOCKS' LINES (GLUTE_LINE): per side a crease with the pelvis, then on past it, and the
+  // LEG'S BORDER through both (HIP_BORDER). The bodies are cast as rays: the pelvis's two half ellipsoids, the thigh egg's two half
+  // spheroids (egg.js: each half's A from its joint's tangency) and the buttock's ellipsoid. A groin crease point at distance s
+  // from the middle is the height where the thigh's front surface (cast along F, from in front) goes behind the pelvis's; a
+  // buttock's, where the buttock's back surface (cast along -F, from behind) goes behind the pelvis's.
+  const groinLines = (F, U, S, hipMid, P) => {
+    const W = (p, v, k) => ({ x: p.x + v.x * k, y: p.y + v.y * k, z: p.z + v.z * k });   // (world units)
+    const dt = (p, q) => p.x * q.x + p.y * q.y + p.z * q.z;
+    const nrm = (v) => { const l = Math.hypot(v.x, v.y, v.z) || 1; return { x: v.x / l, y: v.y / l, z: v.z / l }; };
+    // a (half) ellipsoid { C, axes: [[d, a] x 3], half: the side of axes[0] kept (+1 / -1; 0: whole) }: the ray X + t D's far
+    // hit (its outer surface facing back along the ray: what is seen from far along D)
+    const hit = (X, E, D) => {
+      const y0 = E.axes.map(([d, a]) => dt(d, { x: X.x - E.C.x, y: X.y - E.C.y, z: X.z - E.C.z }) / a), f = E.axes.map(([d, a]) => dt(d, D) / a);
+      const qa = f[0] ** 2 + f[1] ** 2 + f[2] ** 2, qb = y0[0] * f[0] + y0[1] * f[1] + y0[2] * f[2], qc = y0[0] ** 2 + y0[1] ** 2 + y0[2] ** 2 - 1;
+      const disc = qb * qb - qa * qc;
+      if (disc < 0) return null;
+      const t = (-qb + Math.sqrt(disc)) / qa, y = y0.map((v, k) => v + t * f[k]);
+      if (y[0] * E.half < 0) return null;
+      return { t, n: nrm(E.axes.reduce((s_, [d, a], k) => W(s_, d, y[k] / a), { x: 0, y: 0, z: 0 })) };
+    };
+    const outer = (X, bodies, D) => bodies.reduce((b, E) => { const r = hit(X, E, D); return r && (!b || r.t > b.t) ? r : b; }, null);
+    const pelvis = [1, -1].map((half) => ({ C: P.M, axes: [[P.a, half > 0 ? P.A2 : P.A1], [P.w, P.Bw], [P.n, P.Bn]], half }));
+    const back = { x: -F.x, y: -F.y, z: -F.z };
+    const out = [], borders = [];
+    legs.forEach(([thigh], i) => {
+      const sg = i === 0 ? 1 : -1, A = thigh.a.c, Bk = thigh.b.c, L = Math.hypot(Bk.x - A.x, Bk.y - A.y, Bk.z - A.z) || 1;
+      const u = { x: (Bk.x - A.x) / L, y: (Bk.y - A.y) / L, z: (Bk.z - A.z) / L }, at = Math.min(THIGH_EGG.at * h, 0.9 * L), B = THIGH_EGG.B * h;
+      const M = W(A, u, at), e1 = nrm({ x: u.y * F.z - u.z * F.y, y: u.z * F.x - u.x * F.z, z: u.x * F.y - u.y * F.x });
+      const e2 = { x: u.y * e1.z - u.z * e1.y, y: u.z * e1.x - u.x * e1.z, z: u.x * e1.y - u.y * e1.x };
+      const legB = [];
+      [[at, thigh.a.r, -1], [L - at, thigh.b.r, 1]].forEach(([d, r, half]) => {
+        const q = (B * B - r * r) / (d * d);
+        if (q > 0) legB.push({ C: M, axes: [[u, B * Math.sqrt((1 + q) / q)], [e1, B], [e2, B]], half });
+      });
+      const gluteB = [{ C: glutes[i].C, axes: glutes[i].axes, half: 0 }];
+      const X = (s, up) => W(W(hipMid, S, sg * s * h), U, up * h);
+      // one crease line: `cfg` (GROIN / GLUTE_LINE), `limb` (the bodies coming out of the pelvis), D (the ray's direction)
+      const line = (cfg, limb, D) => {
+        const gap = (s, up) => {   // the limb's outer surface beyond the pelvis's (> 0) or under it
+          const a = outer(X(s, up), limb, D), b = outer(X(s, up), pelvis, D);
+          return !a ? -1 : !b ? 1 : a.t - b.t;
+        };
+        const crease = (s) => {   // the highest crossing: down from the top in steps, then bisected
+          let hi = 0.12;
+          for (let lo = hi - 0.01; lo >= -0.12; hi = lo, lo -= 0.01) {
+            if (gap(s, lo) > 0 && gap(s, hi) < 0) {
+              for (let k = 0; k < 24; k++) { const m = (lo + hi) / 2; if (gap(s, m) > 0) lo = m; else hi = m; }
+              return (lo + hi) / 2;
+            }
+          }
+          return null;
+        };
+        const where = [];
+        for (let k = 0; k <= cfg.steps; k++) {
+          const s = cfg.from + ((cfg.to - cfg.from) * k) / cfg.steps, up = crease(s);
+          if (up !== null) where.push([s, up]);
+        }
+        if (where.length < 2) return null;
+        // on past the crease: along its end's direction (in the side / up plane), turned up by `lift`
+        const [s1, u1] = where[where.length - 1], [s0, u0] = where[where.length - 2];
+        const ang = Math.atan2(u1 - u0, s1 - s0) + cfg.lift;
+        for (let k = 1; k <= 2; k++) where.push([s1 + (cfg.past * k * Math.cos(ang)) / 2, u1 + (cfg.past * k * Math.sin(ang)) / 2]);
+        const pts = [], normals = [], ups = [];
+        for (const [s, up] of where) {
+          const X0 = X(s, up), a = outer(X0, limb, D), b = outer(X0, pelvis, D), top = a && (!b || a.t > b.t) ? a : b;
+          if (!top) return null;
+          // (at the crease both surfaces meet: their normals' middle, so the line faces the eye as both do)
+          const n = a && b && Math.abs(a.t - b.t) < 1e-3 * h ? nrm(W(a.n, b.n, 1)) : top.n;
+          pts.push(W(W(X0, D, top.t), n, -cfg.sink * h)); normals.push(n); ups.push(up);
+        }
+        return { pts, normals, ups };
+      };
+      const fr = line(GROIN, legB, F), bk = line(GLUTE_LINE, gluteB, back);
+      for (const m of [fr, bk]) if (m) out.push({ pts: m.pts, normals: m.normals });
+      if (!fr || !bk) return;
+      // the border over the hip: round the vertical axis through the hip joint (angle th from the side: 0 out, PI / 2 forward),
+      // from the groin line's outer end to the buttock's line's, its height eased between theirs; each point the outermost hit of
+      // a ray from the axis outward
+      const all = [...pelvis, ...legB, ...gluteB];
+      const axis = (up) => X(HIP_W, up);
+      const angOf = (p, up) => { const c = axis(up), q = { x: p.x - c.x, y: p.y - c.y, z: p.z - c.z }; return Math.atan2(dt(q, F), sg * dt(q, S)); };
+      const nf = fr.pts.length - 1, nb = bk.pts.length - 1, Hf = fr.ups[nf], Hb = bk.ups[nb];
+      const tf = angOf(fr.pts[nf], Hf); let tb = angOf(bk.pts[nb], Hb);
+      if (tb > tf) tb -= 2 * Math.PI;   // (round the outside: the angle falls from the front through 0 to the back)
+      const pts = [...fr.pts], normals = [...fr.normals];
+      for (let k = 1; k < HIP_BORDER.steps; k++) {
+        const v = k / HIP_BORDER.steps, e = v * v * (3 - 2 * v), th = tf + (tb - tf) * v, up = Hf + (Hb - Hf) * e;
+        const D = W(W({ x: 0, y: 0, z: 0 }, S, sg * Math.cos(th)), F, Math.sin(th)), X0 = axis(up);
+        const r = outer(X0, all, D);   // (from the axis outward: the outermost hit)
+        if (!r) return;
+        pts.push(W(X0, D, r.t)); normals.push(r.n);
+      }
+      for (let k = nb; k >= 0; k--) { pts.push(bk.pts[k]); normals.push(bk.normals[k]); }
+      borders.push({ pts, normals });
+    });
+    body.legBorders = borders;
+    return out;
   };
   return { parts, pose };
 }

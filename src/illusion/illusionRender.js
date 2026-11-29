@@ -24,7 +24,7 @@ import { lamps, lampAt, lampTone } from './lamps.js';
 import { clipLoopNear } from './patch.js';
 import { windAt } from './wind.js';
 import { buildFigure, buildStaticFigure, BONES } from './figure.js';
-import { markSides, polylineSides, MARK_COLOR } from './marks.js';
+import { markSides, polylineSides, shownSamples, sampleOutline, curveRuns, MARK_COLOR } from './marks.js';
 import { player } from '../core/flyCamera.js';
 let frameSway = null;   // this frame's wind field (buildIllusionFrame), or null
 
@@ -1136,12 +1136,10 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
         const last = shapes[idxs[idxs.length - 1]];
         const capsule = idxs.map((i) => shapes[i]).find((t) => !t.o.kind);   // (o: a capsule part, never a quad: quads count as ground)
         const first = capsule ? capsule.o : last.o;
-        let tone = litOf(first.fill);
         const probe = first.a ? first.a.c : first.c || first.pts[0];   // (a capsule's end, a disc's center: a hand alone on screen)
-        if (light.on && (light.dir.y <= 0 || (terrain && terrain.F && terrain.F.point && terrain.F.point(probe)))) {
-          const lift = lamps.length ? lampAt(probe) : null;
-          tone = lift ? lampTone(first.fill, shadeOf(first.fill), lift) : shadeOf(first.fill);
-        }
+        const inShade = light.on && (light.dir.y <= 0 || (terrain && terrain.F && terrain.F.point && terrain.F.point(probe)));
+        const lift = inShade && lamps.length ? lampAt(probe) : null;
+        const toneOf = (c) => (!inShade ? litOf(c) : lift ? lampTone(c, shadeOf(c), lift) : shadeOf(c));   // (every part's color alike)
         const body = shapes[idxs[0]].o.body, box = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
         for (const i of idxs) {
           const s = shapes[i];
@@ -1154,25 +1152,143 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
         const still = idxs.every((i) => !shapes[i].o.move || shapes[i].o.idle), parts = idxs.map((i) => shapes[i].pieces), C = body.mergedCache;
         let pieces = still && C && C.key === camKey && C.parts.length === parts.length && C.parts.every((q, k) => q === parts[k]) ? C.pieces : null;
         if (!pieces) {
-          const sides = [];
           // every loop wound the same way (nonzero: a quad seen from its other side would cancel the capsules it overlaps)
           let ref = 0;
           for (const i of idxs) for (const p of shapes[i].pieces) if (!shapes[i].o.kind) { ref = ref || loopsWound(p.sides)[0]; }
-          for (const i of idxs) for (const p of shapes[i].pieces) for (const L of splitLoops(p.sides)) {
-            const lp = ref && Math.sign(loopArea(L)) !== Math.sign(ref) ? reverseLoop(L) : L;
-            lp.forEach((sd, k) => sides.push(k === 0 ? { ...sd, move: true } : sd));
+          const loopsOf = (s) => {
+            const sides = [];
+            for (const p of s.pieces) for (const L of splitLoops(p.sides)) {
+              const lp = ref && Math.sign(loopArea(L)) !== Math.sign(ref) ? reverseLoop(L) : L;
+              lp.forEach((sd, k) => sides.push(k === 0 ? { ...sd, move: true } : sd));
+            }
+            return sides;
+          };
+          const ss = idxs.map((i) => shapes[i]), torso = ss.find((t) => t.o.torso);
+          // LAYERS (with a torso, whose color may differ from the limbs'): the parts behind the torso (one fill per color: their
+          // union), the torso, the parts in front of it, the MARKS, then the parts that COVER the marks (nearer than a shown mark
+          // point that lies in their outline on screen: an arm across the chest), so a mark ends exactly on their outline. In
+          // front of the torso: nearer where they come closest on screen, each by its depth toward the eye from its axis (`depthR`,
+          // else its capsule's radius).
+          const axis = (o) => (o.a ? [o.a.c, o.b.c, Math.max(o.a.r, o.b.r)] : [o.c, o.c, o.boundR || 0]);
+          const lerp = (p, q, t) => ({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t, z: p.z + (q.z - p.z) * t });
+          const cl = (v) => Math.max(0, Math.min(1, v));
+          const seg2 = (P0, P1, Q0, Q1) => {   // the closest params of two screen segments
+            const dx = P1.x - P0.x, dy = P1.y - P0.y, ex = Q1.x - Q0.x, ey = Q1.y - Q0.y, rx = P0.x - Q0.x, ry = P0.y - Q0.y;
+            const a = dx * dx + dy * dy, e = ex * ex + ey * ey, f = ex * rx + ey * ry, c = dx * rx + dy * ry, b = dx * ex + dy * ey;
+            if (a < 1e-9 && e < 1e-9) return [0, 0];
+            if (a < 1e-9) return [0, cl(f / e)];
+            if (e < 1e-9) return [cl(-c / a), 0];
+            const den = a * e - b * b;
+            let u = den > 1e-9 ? cl((b * f - c * e) / den) : 0, t = (b * u + f) / e;
+            if (t < 0) { t = 0; u = cl(-c / a); } else if (t > 1) { t = 1; u = cl((b - c) / a); }
+            return [u, t];
+          };
+          const inFront = (s) => {
+            const [A, B, r] = axis(s.o), [TA, TB, tr] = axis(torso.o);
+            const [u, t] = seg2(projectPoint(A), projectPoint(B), projectPoint(TA), projectPoint(TB));
+            return depthOf(lerp(A, B, u)) - (s.o.depthR || r) < depthOf(lerp(TA, TB, t)) - (torso.o.depthR || tr);
+          };
+          // the HIPS: the torso and the thighs (`hips`: with their buttocks) as ONE shape, in the torso's color above the legs'
+          // borders and the legs' below (hipsPiece)
+          const hips = torso ? ss.filter((t) => t.o.hips) : [], inHips = (t) => t === torso || hips.includes(t);
+          const behind = [], front = [];
+          for (const s of ss) if (!inHips(s)) (torso && inFront(s) ? front : behind).push(s);
+          // the parts covering a shown mark point p: p lies in their outline on screen and their axis, where it comes nearest to the
+          // ray to p, is nearer than p (a part whose surface holds p, a thigh under a groin line, has its axis behind it)
+          const cover = new Set();
+          if (body.marks) {
+            const polys = new Map();
+            const inside = (s, q) => {
+              if (!s.box || q.x < s.box.x0 || q.x > s.box.x1 || q.y < s.box.y0 || q.y > s.box.y1) return false;
+              let P = polys.get(s);
+              if (!P) polys.set(s, (P = s.pieces.flatMap((p) => splitLoops(p.sides).map((L) => sampleOutline(L)))));
+              return P.some((poly) => {
+                let c = false;
+                for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+                  const a = poly[i], b = poly[j];
+                  if ((a.y > q.y) !== (b.y > q.y) && q.x < a.x + ((b.x - a.x) * (q.y - a.y)) / (b.y - a.y)) c = !c;
+                }
+                return c;
+              });
+            };
+            const nearer = (s, p) => {
+              const [A, B] = axis(s.o), d = { x: B.x - A.x, y: B.y - A.y, z: B.z - A.z }, v = { x: p.x - camPos.x, y: p.y - camPos.y, z: p.z - camPos.z };
+              const w = { x: A.x - camPos.x, y: A.y - camPos.y, z: A.z - camPos.z };
+              const a = d.x * d.x + d.y * d.y + d.z * d.z, b = d.x * v.x + d.y * v.y + d.z * v.z, c = v.x * v.x + v.y * v.y + v.z * v.z;
+              const e = d.x * w.x + d.y * w.y + d.z * w.z, f = v.x * w.x + v.y * w.y + v.z * w.z, den = a * c - b * b;
+              const u = a < 1e-12 || den <= 1e-12 ? 0 : cl((b * f - c * e) / den);   // (the axis's param nearest the ray)
+              return depthOf(lerp(A, B, u)) < depthOf(p);
+            };
+            for (const p of shownSamples(body.marks, camPos)) {
+              if (depthOf(p) <= NEAR) continue;
+              const q = projectPoint(p);
+              for (const s of ss) if (!inHips(s) && !cover.has(s) && inside(s, q) && nearer(s, p)) cover.add(s);
+            }
           }
-          pieces = [{ sides, fill: tone, base: first.fill, colors: SIDE_COLORS, keep: still }];
-          // its MARKS (marks.js: the collarbones, the breasts' lower edges): green lines on the skin, over the body's fill, in the
-          // same shape (drawn with it)
+          const layer = (list) => {
+            const byFill = new Map();
+            for (const s of list) { const f = s.o.fill; if (!byFill.has(f)) byFill.set(f, []); byFill.get(f).push(...loopsOf(s)); }
+            return [...byFill].map(([f, sides]) => ({ sides, fill: toneOf(f), base: f, colors: SIDE_COLORS, keep: still }));
+          };
+          // the hips' shape: filled in the torso's color, then in the legs' color minus the region ABOVE the legs' borders on screen
+          // (a crescent with no shift of its own, shape.js: `self: false`). Each border's longest run facing the eye (figure.js
+          // legBorders: the groin line, over the hip, the buttock's line), taken left to right; the region above: from far above
+          // the hips' box down to the runs, out sideways from their outer ends, a chord between their inner ends (the crotch).
+          const hipsPiece = () => {
+            const sides = [...loopsOf(torso), ...hips.flatMap(loopsOf)], legFill = hips.length ? hips[0].o.fill : torso.o.fill;
+            const piece = { sides, fill: toneOf(torso.o.fill), base: torso.o.fill, colors: SIDE_COLORS, keep: still };
+            if (!hips.length || !body.legBorders || legFill === torso.o.fill) return piece;
+            const runs = [];
+            for (const B of body.legBorders) {
+              let best = null, bl = 0;
+              for (const r of curveRuns(B, camPos, (p) => (depthOf(p) > NEAR ? projectPoint(p) : null))) {
+                let l = 0; for (let k = 1; k < r.length; k++) l += Math.hypot(r[k].x - r[k - 1].x, r[k].y - r[k - 1].y);
+                if (l > bl) { bl = l; best = r; }
+              }
+              if (best) runs.push(best);
+            }
+            let also;
+            if (!runs.length) {   // (no border seen: seen from below, all legs; from above, all torso)
+              const ys = body.legBorders.flatMap((B) => B.pts.map((p) => p.y)), my = ys.reduce((a, b) => a + b, 0) / (ys.length || 1);
+              if (camPos.y >= my) return piece;
+              also = [];
+            } else {
+              const bx = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+              for (const t of [torso, ...hips]) if (t.box) { bx.x0 = Math.min(bx.x0, t.box.x0); bx.y0 = Math.min(bx.y0, t.box.y0); bx.x1 = Math.max(bx.x1, t.box.x1); bx.y1 = Math.max(bx.y1, t.box.y1); }
+              const m = 40, X0 = bx.x0 - m, X1 = bx.x1 + m, Y0 = bx.y0 - m;
+              const mid = (r) => r.reduce((a, q) => a + q.x, 0) / r.length;
+              runs.sort((a, b) => mid(a) - mid(b));
+              let line;
+              if (runs.length === 1) { const r = runs[0]; line = r[0].x <= r[r.length - 1].x ? r : r.slice().reverse(); }
+              else {
+                const [L, R] = runs, mR = mid(R), mL = mid(L);
+                // (each run's outer end: the one farther from the other run)
+                const Lo = Math.abs(L[0].x - mR) >= Math.abs(L[L.length - 1].x - mR) ? L : L.slice().reverse();
+                const Ro = Math.abs(R[R.length - 1].x - mL) >= Math.abs(R[0].x - mL) ? R : R.slice().reverse();
+                line = [...Lo, ...Ro];
+              }
+              const poly = [{ x: X0, y: Y0 }, { x: X0, y: line[0].y }, ...line, { x: X1, y: line[line.length - 1].y }, { x: X1, y: Y0 }];
+              const loop = poly.map((q, k) => ({ kind: 'line', from: q, to: poly[(k + 1) % poly.length], ...(k === 0 ? { move: true } : {}) }));
+              also = [{ p: { sides: loop }, dx: 0, dy: 0 }];
+            }
+            piece.crescents = [{ dx: 0, dy: 0, self: false, color: toneOf(legFill), base: legFill, also }];
+            return piece;
+          };
+          pieces = [...layer(behind.filter((s) => !cover.has(s))), ...(torso ? [hipsPiece()] : []), ...layer(front.filter((s) => !cover.has(s)))];
+          // its MARKS (marks.js: the collarbones, the breasts' lower edges, the groin lines): green lines on the skin, over the
+          // body's fill, in the same shape (drawn with it)
           if (body.marks) {
             const ms = markSides(body.marks, camPos, (p) => (depthOf(p) > NEAR ? projectPoint(p) : null));
             if (body.outlineMarks) ms.push(...polylineSides(body.outlineMarks(projector, camPos)));   // (view dependent: a breast's lower edge)
-            if (ms.length) pieces.push({ sides: ms, fill: MARK_COLOR, base: MARK_COLOR, colors: SIDE_COLORS, keep: still });
+            if (ms.length) pieces.push({ sides: ms, fill: MARK_COLOR, base: MARK_COLOR, mark: true, colors: SIDE_COLORS, keep: still });
           }
+          pieces.push(...layer([...cover]));
           body.mergedCache = still ? { key: camKey, parts, pieces } : null;
         }
-        pieces[0].fill = tone;
+        for (const p of pieces) if (!p.mark) {
+          p.fill = toneOf(p.base);
+          if (p.crescents) for (const c of p.crescents) c.color = toneOf(c.base);
+        }
         const merged = { ...last, o: first, body: true, box: box.x0 <= box.x1 ? box : last.box, pieces };
         shapes[idxs[idxs.length - 1]] = merged;
       }

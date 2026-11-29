@@ -75,8 +75,10 @@ export function drawShape(ctx, shape, { lineWidth = 3, stroke = true } = {}) {
 // loop (a big rectangle plus the loop, even-odd: one clip per loop, so a shape that is a union of loops works).
 // `also`: more shapes taken out with the moved one ([{ p: a shape, dx, dy }]: a joined neighbor moved by its own shift), so the
 // crescent is that of their union where it lies in this shape.
-function crescent(ctx, shape, path, { dx, dy, color, also }) {
-  if (Math.hypot(dx, dy) < 0.05) return;
+// `self: false`: the shape itself is not taken out (no shift): the shape minus its `also` shapes (a figure's legs below their
+// border, illusionRender.js).
+function crescent(ctx, shape, path, { dx, dy, color, also, self = true }) {
+  if (self && Math.hypot(dx, dy) < 0.05) return;
   ctx.save();
   ctx.clip(path);
   let loop = null;
@@ -92,7 +94,7 @@ function crescent(ctx, shape, path, { dx, dy, color, also }) {
     if (s.kind === 'line') loop.lineTo(s.to.x + dx, s.to.y + dy);
     else loop.ellipse(s.e.x + dx, s.e.y + dy, s.e.a, s.e.b, s.e.angle, s.t0, s.t1, s.t1 < s.t0);
   });
-  out(shape.sides, dx, dy);
+  if (self) out(shape.sides, dx, dy);
   flush();
   if (also) for (const a of also) { out(a.p.sides, a.dx, a.dy); flush(); }
   ctx.fillStyle = color;

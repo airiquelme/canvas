@@ -19,10 +19,10 @@ function cr(P, i, u) {
   return { x: f(p0.x, p1.x, p2.x, p3.x), y: f(p0.y, p1.y, p2.y, p3.y), z: f(p0.z, p1.z, p2.z, p3.z) };
 }
 // samples of a mark { pts, normals } (world): positions and normals along the curve
-function sampleMark(m) {
+function sampleMark(m, count = SAMPLES) {
   const out = [], n = m.pts.length - 1;
-  for (let k = 0; k <= SAMPLES; k++) {
-    const s = (k / SAMPLES) * n, i = Math.min(n - 1, Math.floor(s)), u = s - i;
+  for (let k = 0; k <= count; k++) {
+    const s = (k / count) * n, i = Math.min(n - 1, Math.floor(s)), u = s - i;
     out.push({ p: cr(m.pts, i, u), n: cr(m.normals, i, u) });
   }
   return out;
@@ -48,6 +48,18 @@ export function band(Q, w) {
   return sides;
 }
 
+// whether a mark's sample (p, its normal n) shows to the eye (its normal toward it; the mark's `front` side)
+function faces(m, p, n, eye, facing = FACING) {
+  const vx = eye.x - p.x, vy = eye.y - p.y, vz = eye.z - p.z, vl = Math.hypot(vx, vy, vz), F = m.front;
+  return n.x * vx + n.y * vy + n.z * vz > facing * Math.hypot(n.x, n.y, n.z) * vl && (!F || F.x * vx + F.y * vy + F.z * vz > 0);
+}
+// the samples of the marks that show to the eye (world points): what a part drawn over the marks may cover (illusionRender.js)
+export function shownSamples(marks, eye) {
+  const out = [];
+  for (const m of marks) for (const { p, n } of sampleMark(m)) if (faces(m, p, n, eye)) out.push(p);
+  return out;
+}
+
 // The marks' sides (one loop per run that faces the eye) for this view; [] when none shows. eye: the camera's position;
 // project(p): screen point or null (behind the eye).
 export function markSides(marks, eye, project) {
@@ -62,10 +74,7 @@ export function markSides(marks, eye, project) {
       run = [];
     };
     for (const { p, n } of sampleMark(m)) {
-      const vx = eye.x - p.x, vy = eye.y - p.y, vz = eye.z - p.z;
-      const vl = Math.hypot(vx, vy, vz), F = m.front;
-      const faces = n.x * vx + n.y * vy + n.z * vz > FACING * Math.hypot(n.x, n.y, n.z) * vl && (!F || F.x * vx + F.y * vy + F.z * vz > 0);
-      const q = faces ? project(p) : null;
+      const q = faces(m, p, n, eye) ? project(p) : null;
       if (q) run.push(q); else flush();
     }
     flush();
@@ -122,4 +131,18 @@ export function polylineSides(runs) {
     if (len >= MIN_LINES * LINE_PX) out.push(...band(run, LINE_PX));
   }
   return out;
+}
+
+// A curve on the skin given as a mark ({ pts, normals }: a leg's border, figure.js) on screen: its runs that face the eye (out to
+// the outline, not ending just inside it as a mark's), as screen polylines, sampled `perSeg` times per control point step (a border where no line
+// covers it: fine enough that its chords don't show).
+export function curveRuns(curve, eye, project, perSeg = 12) {
+  const runs = [];
+  let run = [];
+  for (const { p, n } of sampleMark(curve, perSeg * (curve.pts.length - 1))) {
+    const q = faces(curve, p, n, eye, 0) ? project(p) : null;   // (out to the outline: the border meets it)
+    if (q) run.push(q); else { if (run.length >= 2) runs.push(run); run = []; }
+  }
+  if (run.length >= 2) runs.push(run);
+  return runs;
 }
