@@ -7,7 +7,7 @@ import { camera, getCameraPosition, computeViewBasis, worldToCamera, makeProject
 import { applyDesignSpaceTransform } from '../core/canvas.js';
 import { drawShape, tracePath, traceSide, sideStart, pointOnEllipse, line } from './shape.js';
 import { capsuleSides } from './capsule.js';
-import { eggSides, ovoidSides } from './egg.js';
+import { eggSides, ovoidSides, ellipsoidImage } from './egg.js';
 import { curvedSides, curveChainSides } from './curve.js';
 import { buildWorld } from './world.js';
 import { buildMeadow } from './meadow.js';
@@ -26,6 +26,8 @@ import { windAt } from './wind.js';
 import { buildFigure, buildStaticFigure, BONES } from './figure.js';
 import { markSides, polylineSides, shownSamples, sampleOutline, curveRuns, MARK_COLOR } from './marks.js';
 import { player } from '../core/flyCamera.js';
+import { placeRig } from '../model/rig.js';
+import { projectedCircleEllipse, ellipseSupport, ellipsePoint } from '../core/geometry.js';
 let frameSway = null;   // this frame's wind field (buildIllusionFrame), or null
 
 // One color per side (capsule: end arc 2, line, end arc 1, line), distinct from every fill.
@@ -114,6 +116,54 @@ export function buildMeadowScene(opts = {}) {
   objects.push(...figure, ...statue, ...statueF, ...m.movers, ...m.poles);
   tree = null;
   return m.groundAt;
+}
+
+// ?scene=model: the MODEL SCENE, where figures are to be built with one streamlined technique (src/model/). So far only a rig
+// (rig.js): its skeleton drawn as red lines (the overlay), nothing else in the scene. `rigs`: the placed rigs ({ joints, bones }).
+const rigs = [];
+// The edges of the convex hull of some screen ellipses (whole: { center, a, b, angle }; a ring seen edge-on may be a sliver):
+// [{ i, j, p, q }]: the common tangent from ellipse i's point p to j's q, wherever the hull's outline goes from i to j. The hull's
+// support is the largest of theirs; it is sampled round the circle (HULL_STEPS), and each change of the largest is bisected to the
+// exact angle where the two supports are equal (no closed-form quartic: it loses roots for thin ellipses).
+const HULL_STEPS = 720;
+// How much an outline side (a hullSides edge: the line p q, its outward screen normal at angle t) faces the camera-space direction
+// W: the cosine between W and the side's surface normal, the normal of the plane through the eye holding that line (the plane
+// tangent to the solid along it), turned outward. Needs `outlineProj` (the frame's persp: { s, cx, cy }).
+let outlineProj = null;
+function outlineFacing({ p, q, t }, W) {
+  const P = outlineProj, ray = (x, y) => ({ x: (x - P.cx) / P.s, y: -(y - P.cy) / P.s, z: 1 });
+  const d0 = ray(p.x, p.y), d1 = ray(q.x, q.y), dn = ray(p.x + Math.cos(t), p.y + Math.sin(t));
+  let N = { x: d0.y * d1.z - d0.z * d1.y, y: d0.z * d1.x - d0.x * d1.z, z: d0.x * d1.y - d0.y * d1.x };
+  if (N.x * (dn.x - d0.x) + N.y * (dn.y - d0.y) + N.z * (dn.z - d0.z) < 0) N = { x: -N.x, y: -N.y, z: -N.z };
+  return (N.x * W.x + N.y * W.y + N.z * W.z) / (Math.hypot(N.x, N.y, N.z) * Math.hypot(W.x, W.y, W.z) || 1);
+}
+function hullSides(E) {
+  if (E.length < 2) return [];
+  const top = (th) => { let best = -Infinity, k = -1; E.forEach((e, i) => { const h = ellipseSupport(e, th); if (h > best) { best = h; k = i; } }); return k; };
+  const out = [], step = (2 * Math.PI) / HULL_STEPS;
+  let prev = top(0);
+  for (let n = 1; n <= HULL_STEPS; n++) {
+    const th = n * step, cur = top(th);
+    if (cur !== prev) {
+      let lo = th - step, hi = th;
+      for (let k = 0; k < 40; k++) { const m = (lo + hi) / 2; if (ellipseSupport(E[prev], m) >= ellipseSupport(E[cur], m)) lo = m; else hi = m; }
+      const t = (lo + hi) / 2;
+      out.push({ i: prev, j: cur, t, p: ellipsePoint(E[prev], t), q: ellipsePoint(E[cur], t) });
+      prev = cur;
+    }
+  }
+  return out;
+}
+export function buildModelScene({ height = 300 } = {}) {
+  objects.length = 0;
+  skipped = 0;
+  terrain = null;
+  groundEdit = null;
+  sky.on = false;
+  lamps.length = 0;
+  rigs.length = 0;
+  rigs.push(placeRig({ height, x: 0, y: 0, z: 0, yaw: 0 }));
+  tree = null;
 }
 
 // ?scene=patch: the floor patch's basic example (patch.js): a ring with a dome as its sheet curve, and one with a bowl.
@@ -1354,12 +1404,48 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
     }
   }
   // the figures' SKELETONS (temporary guide, figure.js): each joint on screen, null when behind the eye
+  // (and the model scene's rigs): { J: each joint on screen, null when behind the eye, bones: [[a, b]] }
   const skeletons = [], seen = new Set();
+  const onScreen = (joints) => { const J = {}; for (const k in joints) { const p = joints[k]; J[k] = depthOf(p) > NEAR ? projectPoint(p) : null; } return J; };
   for (const o of objects) if (o.body && o.body.joints && !seen.has(o.body)) {
     seen.add(o.body);
-    const J = {};
-    for (const k in o.body.joints) { const p = o.body.joints[k]; J[k] = depthOf(p) > NEAR ? projectPoint(p) : null; }
-    skeletons.push(J);
+    skeletons.push({ J: onScreen(o.body.joints), bones: BONES });
+  }
+  // (its rings and joint balls, purple: the exact images of their circles and spheres; none crossing the eye's plane. SIDES, blue:
+  // per SOLID (rig.js SOLIDS: the hull of some balls and rings) its named pairs' joining outlines (the side facing `away`), or the
+  // edges of its outline, the hull of its parts' images: hullSides)
+  outlineProj = projector.persp;
+  for (const r of rigs) {
+    const ims = {}, sides = [];
+    const X = { x: 1, y: 0, z: 0 }, Y = { x: 0, y: 1, z: 0 }, Z = { x: 0, y: 0, z: 1 };
+    for (const b of r.balls || []) {
+      if (depthOf(b.center) - b.radius <= NEAR) continue;
+      const e = ellipsoidImage(projector, b.center, [[X, b.radius], [Y, b.radius], [Z, b.radius]]);
+      if (e) ims[b.name] = { center: { x: e.x, y: e.y }, a: e.a, b: e.b, angle: e.angle };
+    }
+    const ringIms = {};
+    for (const g of r.rings || []) if (depthOf(g.center) - g.radius > NEAR) ringIms[g.name] = projectedCircleEllipse(g.center, g.radius, g, projectPoint);
+    for (const S of r.solids || []) {
+      if (S.sides) {   // (its named pairs: the side of their own outline facing `away`)
+        for (const { a, b, away } of S.sides) {
+          const A = ims[a], B = ims[b];
+          if (!A || !B) continue;
+          const W0 = projector.toCamera(r.joints[a]), W1 = projector.toCamera({ x: r.joints[a].x + away.x, y: r.joints[a].y + away.y, z: r.joints[a].z + away.z });
+          const W = { x: W1.x - W0.x, y: W1.y - W0.y, z: W1.z - W0.z };
+          let best = null, bs = -Infinity;
+          for (const E of hullSides([A, B])) {   // (none: one circle covers the other)
+            const sc = outlineFacing(E, W);
+            if (sc > bs) { bs = sc; best = E; }
+          }
+          if (best) sides.push([best.p, best.q, S.name, a, b]);
+        }
+        continue;
+      }
+      const parts = [...S.balls.map((n) => [n, ims[n]]), ...S.rings.map((n) => [n, ringIms[n]])];
+      if (parts.some(([, e]) => !e)) continue;   // (a part behind the eye)
+      for (const { i, j, p, q } of hullSides(parts.map(([, e]) => e))) sides.push([p, q, S.name, parts[i][0], parts[j][0]]);   // (its solid and parts: for tools)
+    }
+    skeletons.push({ J: onScreen(r.joints), bones: r.bones, rings: [...Object.values(ringIms), ...Object.values(ims)], sides });
   }
   return { t0, t1, fit, view, darkMode, shapes, shadows, stats, frameNo, projectPoint, camPos, forward: basis.forward, skeletons,
     pixelGround, basis, persp: projector.persp, casters, field: terrain && terrain.F, lamps,
@@ -1478,12 +1564,24 @@ function drawOverlay(ctx, F) {
   const { fit, view, darkMode, shapes } = F;
   if (F.skeletons && F.skeletons.length) {   // the figures' skeletons (temporary): red bones, joints as dots, over everything
     ctx.strokeStyle = ctx.fillStyle = '#ff0000'; ctx.lineWidth = 1.5 / fit; ctx.lineCap = 'round';
-    for (const J of F.skeletons) {
+    for (const { J, bones } of F.skeletons) {
       ctx.beginPath();
-      for (const [a, b] of BONES) if (J[a] && J[b]) { ctx.moveTo(J[a].x, J[a].y); ctx.lineTo(J[b].x, J[b].y); }
+      for (const [a, b] of bones) if (J[a] && J[b]) { ctx.moveTo(J[a].x, J[a].y); ctx.lineTo(J[b].x, J[b].y); }
       ctx.stroke();
       for (const k in J) if (J[k]) { ctx.beginPath(); ctx.arc(J[k].x, J[k].y, 2.5 / fit, 0, Math.PI * 2); ctx.fill(); }
     }
+    ctx.strokeStyle = '#a020f0';   // (the rigs' RINGS: purple, part borders)
+    ctx.beginPath();
+    for (const { rings } of F.skeletons) if (rings) for (const e of rings) {
+      ctx.moveTo(e.center.x + e.a * Math.cos(e.angle), e.center.y + e.a * Math.sin(e.angle));
+      ctx.ellipse(e.center.x, e.center.y, e.a, Math.max(e.b, 1e-6), e.angle, 0, Math.PI * 2);
+    }
+    ctx.stroke();
+    ctx.strokeStyle = '#1e6fff';   // (the solids' SIDES: blue)
+    ctx.beginPath();
+    for (const { sides } of F.skeletons) if (sides) for (const [p, q] of sides) { ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); }
+    ctx.stroke();
+    ctx.strokeStyle = ctx.fillStyle = '#ff0000';
   }
   if (F.groundEdit) {   // the grid's aim (main.js: E digs, R places at the screen's center)
     const cx = (view.x0 + view.x1) / 2, cy = (view.y0 + view.y1) / 2, r = 7;

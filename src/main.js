@@ -5,7 +5,7 @@ import { buildBasicScene, buildFullScene, buildShellScene, nodes, meshes } from 
 import { render } from './meshes/render.js';
 import { renderShells } from './shells/shellRender.js';
 import { shells } from './shells/shell.js';
-import { grass, silhouette, groundShade, meadowSun, editGround, groundEdits, buildMeadowScene, buildPatchScene, buildPairsScene, buildSheetsScene, buildWorldScene, renderIllusion, buildIllusionFrame, drawIllusionOverlay, walkGround } from './illusion/illusionRender.js';
+import { grass, silhouette, groundShade, meadowSun, editGround, groundEdits, buildMeadowScene, buildModelScene, buildPatchScene, buildPairsScene, buildSheetsScene, buildWorldScene, renderIllusion, buildIllusionFrame, drawIllusionOverlay, walkGround } from './illusion/illusionRender.js';
 import { bestBackend } from './gpu/backend.js';
 import { wind } from './illusion/wind.js';
 import { enableFly, updateFly, flyStatus, fly, walk } from './core/flyCamera.js';
@@ -51,13 +51,14 @@ resizeCanvas();
 // Resizing clears the canvas; redraw so a paused view doesn't stay blank.
 window.addEventListener('resize', () => { resizeCanvas(); drawFrame(); });
 
-// The default is the illusion meadow (meadow.js); ?scene=world the stress world, ?scene=sheets one of each sheet, ?scene=pairs the illusion's first three pairs, ?scene=shells the
+// The default is the illusion meadow (meadow.js); ?scene=model the model scene (src/model/), ?scene=world the stress world, ?scene=sheets one of each sheet, ?scene=pairs the illusion's first three pairs, ?scene=shells the
 // shells, ?scene=basic the small skew scene, ?scene=full the squashed-nodes demo.
 const sceneName = new URLSearchParams(location.search).get('scene');
 const illusionScene = !['shells', 'basic', 'full'].includes(sceneName);
 const shellScene = sceneName === 'shells';
 const worldScene = sceneName === 'world';
-const meadowScene = illusionScene && !['world', 'sheets', 'pairs', 'patch'].includes(sceneName);
+const modelScene = sceneName === 'model';   // ?scene=model: model creation (src/model/), so far a rig's skeleton
+const meadowScene = illusionScene && !['world', 'sheets', 'pairs', 'patch', 'model'].includes(sceneName);
 const animScene = worldScene || meadowScene;   // scenes with movers (animated every frame)
 // The world's size, set by the panel's sliders (illusion world only).
 const worldOpts = { count: 3000, curved: 100, movers: 200, walls: 48, sheets: 600 };
@@ -66,6 +67,10 @@ if (illusionScene) {
   if (worldScene) buildWorldScene(worldOpts);
   else if (sceneName === 'sheets') buildSheetsScene();
   else if (sceneName === 'patch') buildPatchScene();
+  else if (modelScene) {   // the rig (300 units tall) at the origin, seen from its front, the eye at its chest's height
+    buildModelScene({ height: 300 });
+    camera.target = { x: 0, y: 165, z: 0 }; camera.orbitAngle = 0; camera.height = 0;
+  }
   else if (sceneName === 'pairs') { buildPairsScene(); strokes.on = true; }   // the pairs scene is about its borders
   else {   // the meadow: the eye 60 units over the ground, looking across it
     let saved = null;   // the ground's edits from an earlier visit (grid.js), replayed
@@ -143,6 +148,7 @@ let darkMode = false;
 // The illusion scene flies (flyCamera.js) instead of orbiting.
 if (illusionScene) enableFly(canvas, () => { pendingDraw = true; });
 if (worldScene) fly.speed = 600;
+if (modelScene) fly.speed = 90;   // (slow: the model is close; Q still runs 6x)
 if (meadowScene) { fly.ground = walkGround; walk.on = true; }   // starts walking, in third person (Enter: fly)
 let pendingDraw = true;
 
