@@ -115,11 +115,11 @@ export const SOLIDS = [
   { name: 'malleoli', balls: ['ankle', 'malleolusIn', 'malleolusOut'], mirror: true, sides: [
     { a: 'malleolusIn', b: 'ankle', both: true },
     { a: 'malleolusOut', b: 'ankle', both: true }] },
-  // the foot: the heel's, the ankle's and the toes' knuckles' balls; drawn so far: the heel's back edge (heel - ankle, toward the
-  // back: from the 2nd knuckle to the heel) and the foot's two sides (ankle - the little pad, outward; ankle - the big
+  // the foot: the heel's, the ankle's and the toes' knuckles' balls; drawn so far: heel - ankle (both sides of their
+  // outline) and the foot's two sides (ankle - the little pad, outward; ankle - the big
   // toe's pad, inward)
   { name: 'foot', balls: ['heel', 'ankle', 'mtp1', 'mtp2', 'mtp3', 'mtp4', 'mtp5'], mirror: true, sides: [
-    { a: 'heel', b: 'ankle', away: ['mtp2', 'heel'] },
+    { a: 'heel', b: 'ankle', both: true },   // (both sides: the back edge and the one toward the toes)
     { a: 'ankle', b: 'padOut', away: ['mtp1', 'mtp5'] },   // (outward: to the little pad, not the little toe's knuckle)
     // (inward: to the big toe's pad, not its knuckle) BOTH sides of their outline (`both`: picking one facing up and one facing
     // down chose the SAME side at some angles, and the other line vanished; so for every pair below)
@@ -152,11 +152,17 @@ const neckOf = (i) => (i === 1 ? 'ip' : 'pip') + i;
 // { along: [a, b], until: [c, d] }: BOTH blue lines joining a and b, each from its end on b's circle back to where it crosses the
 // blue line joining c and d on the same side of the screen (else to its end on a's circle): each toe's two sides, from the tip to
 // the neck's pinch, where they meet the knuckle's lines; and the knuckle - neck lines from the knuckle to that same pinch.
+const WEB_ROUND = 0.7;
 export const OUTLINES = [1, 2, 3, 4, 5].flatMap((i) => [
   { ball: 'toe' + i, from: neckOf(i), mirror: true },
   { along: [neckOf(i), 'toe' + i], until: ['mtp' + i, neckOf(i)], mirror: true },
   // (and the knuckle's two lines to the neck, from the knuckle's circle to the same pinch: the toe's sides meet there)
-  { along: [neckOf(i), 'mtp' + i], until: [neckOf(i), 'toe' + i], mirror: true }]);
+  { along: [neckOf(i), 'mtp' + i], until: [neckOf(i), 'toe' + i], mirror: true },
+  // { between: [a, b], round }: the WEBBING between two neighboring toes: an ellipse arc joining the neck ends (the pinches) of
+  // the knuckle - neck lines of knuckles a and b that face each other (of each knuckle's two, the one whose pinch is nearer the
+  // other toe's neck), leaving each pinch along its line toward the knuckle and staying inside the triangle the two lines make
+  // (none when they make none). `round`: the arc's weight (0 the straight line, 1 a parabola reaching halfway to the apex)
+  ...(i < 5 ? [{ between: ['mtp' + i, 'mtp' + (i + 1)], round: WEB_ROUND, mirror: true }] : [])]);
 
 // The rig's joints in the world: { joints: { name: point }, bones: [[a, b]], rings: [...], balls: [...], solids: [...] } for a body `height` units tall standing at x, z
 // (the ground at y) facing yaw (its front along (cos yaw, sin yaw)). `pose`: { joint: { turn: degrees } } (both sides alike),
@@ -259,7 +265,8 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
   }
   const outs = [];   // (the outlines: { ball, from } or { along, until, away } with world names and the away vector)
   for (const O of outlines) for (const k of O.mirror ? ['L', 'R'] : ['']) {
-    if (O.ball) outs.push({ ball: O.ball + k, from: O.from + k });
+    if (O.between) outs.push({ between: O.between.map((n) => n + k), round: O.round });
+    else if (O.ball) outs.push({ ball: O.ball + k, from: O.from + k });
     else if (O.web) outs.push({ web: O.web.map((n) => n + k), depth: O.depth, part: O.part && O.part.map((n) => n + k) });
     else if (O.chain) outs.push({ toe: O.toe + k, other: O.other + k, chain: O.chain.map((n) => n + k) });
     else if (O.arch) {

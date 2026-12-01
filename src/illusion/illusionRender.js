@@ -1476,9 +1476,24 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
   // (and the model scene's rigs): { J: each joint on screen, null when behind the eye, bones: [[a, b]] }
   const skeletons = [], seen = new Set();
   const onScreen = (joints) => { const J = {}; for (const k in joints) { const p = joints[k]; J[k] = depthOf(p) > NEAR ? projectPoint(p) : null; } return J; };
+  // each bone on screen, clipped where it crosses the eye's plane (depth is linear along it), so a bone with a joint behind the
+  // eye (looking down at the foot from below the knee) still shows its part in front: [[p, q]]
+  const boneLines = (joints, bones) => {
+    const L = [];
+    for (const [a, b] of bones) {
+      const A = joints[a], B = joints[b];
+      if (!A || !B) continue;
+      const za = depthOf(A), zb = depthOf(B);
+      if (za <= NEAR && zb <= NEAR) continue;
+      const at = (t) => projectPoint({ x: A.x + (B.x - A.x) * t, y: A.y + (B.y - A.y) * t, z: A.z + (B.z - A.z) * t });
+      const tc = (NEAR - za) / (zb - za);
+      L.push([za > NEAR ? projectPoint(A) : at(tc), zb > NEAR ? projectPoint(B) : at(tc)]);
+    }
+    return L;
+  };
   for (const o of objects) if (o.body && o.body.joints && !seen.has(o.body)) {
     seen.add(o.body);
-    skeletons.push({ J: onScreen(o.body.joints), bones: BONES });
+    skeletons.push({ J: onScreen(o.body.joints), bones: BONES, lines: boneLines(o.body.joints, BONES) });
   }
   // (its rings and joint balls, purple: the exact images of their circles and spheres; none crossing the eye's plane. SIDES, blue:
   // per SOLID (rig.js SOLIDS: the hull of some balls and rings) its named pairs' joining outlines (the side facing `away`), or the
@@ -1525,7 +1540,9 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
     const chains = [];
     const envelopes = [];
     const archs = [];
-    for (const { ball, from, along, until, away, web, depth, toe, other, chain, envelope, minus, arch, draw, part, webs: withWebs, joined } of r.outlines || []) {
+    const betweens = [];
+    for (const { ball, from, along, until, away, web, depth, toe, other, chain, envelope, minus, arch, draw, part, webs: withWebs, joined, between, round } of r.outlines || []) {
+      if (between) { betweens.push({ between, round }); continue; }
       if (web) { webs.push({ web, depth, part }); continue; }
       if (chain) { chains.push({ toe, other, chain }); continue; }
       if (envelope) { envelopes.push({ envelope, minus, withWebs, joined }); continue; }
@@ -1568,6 +1585,42 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
     // half ellipse from one end to the other: center the ends' middle M, semi-diameters U = A - M and V = depth |U| along the two
     // runs' mean direction from tip to neck; sampled (a polyline, drawn dashed)
     const webLines = [];
+    // BETWEEN the toes, the WEBBING: per neighboring pair of knuckles, their knuckle - neck runs that face each other (each
+    // knuckle's run whose pinch end is nearer the other toe's neck center). From each pinch end A, B the run goes toward its
+    // knuckle; the two lines A + s da, B + t db meet at X. Only when they make a triangle (s > 0 and t > 0: X lies toward the
+    // knuckles from both pinches) is the web drawn: the rational quadratic Bezier A, X, B with weight w < 1, an exact ellipse arc,
+    // tangent to the runs' lines at A and B and inside the triangle A B X (a convex arc between its two tangents), so it never
+    // crosses the toes' lines; no deeper than the runs' knuckle ends (below). Sampled (32 steps).
+    for (const { between: [ka, kb], round } of betweens) {
+      const RA = runsOf[ka], RB = runsOf[kb];
+      if (!RA || !RB) continue;
+      const na = ims[RA[0].neck], nb = ims[RB[0].neck];
+      if (!na || !nb) continue;
+      const nearest = (R, c) => R.reduce((best, q) => (Math.hypot(q.p.x - c.x, q.p.y - c.y) < Math.hypot(best.p.x - c.x, best.p.y - c.y) ? q : best));
+      const ra = nearest(RA, nb.center), rb = nearest(RB, na.center), A = ra.p, B = rb.p;
+      const dax = ra.q.x - A.x, day = ra.q.y - A.y, dbx = rb.q.x - B.x, dby = rb.q.y - B.y, den = dax * dby - day * dbx;
+      if (Math.abs(den) < 1e-9 * Math.hypot(dax, day) * Math.hypot(dbx, dby)) continue;   // (parallel: no triangle)
+      const wx = B.x - A.x, wy = B.y - A.y, sA = (wx * dby - wy * dbx) / den, tB = (wx * day - wy * dax) / den;
+      if (!(sA > 0 && tB > 0)) continue;   // (the lines meet behind a pinch: no triangle, no web)
+      // (DEPTH: nearly parallel runs put X far away (0.2 degrees apart: 120 run lengths), and the arc, reaching w / (1 + w) of the
+      // way from the chord's middle M to X at its middle, stretched far past the toes. So the arc also stays short of the line
+      // through the runs' knuckle ends Qa, Qb: if that line crosses M -> X at a fraction f, w is capped at f / (1 - f). Still
+      // tangent at both ends and inside the triangle; it flattens continuously as the runs turn parallel, no popping)
+      const X = { x: A.x + sA * dax, y: A.y + sA * day }, pts = [];
+      const M = { x: (A.x + B.x) / 2, y: (A.y + B.y) / 2 }, Qa = ra.q, Qb = rb.q;
+      const mx = X.x - M.x, my = X.y - M.y, qx = Qb.x - Qa.x, qy = Qb.y - Qa.y, qd = mx * qy - my * qx;
+      let w = round;
+      if (Math.abs(qd) > 1e-12) {
+        const f = ((Qa.x - M.x) * qy - (Qa.y - M.y) * qx) / qd;
+        if (f <= 0) continue;   // (the knuckle ends' line passes the chord: no room for a web)
+        if (f < 1 && w / (1 + w) > f) w = f / (1 - f);
+      }
+      for (let n = 0; n <= 32; n++) {
+        const t = n / 32, a = (1 - t) * (1 - t), b = 2 * w * t * (1 - t), c = t * t, d = a + b + c;
+        pts.push({ x: (a * A.x + b * X.x + c * B.x) / d, y: (a * A.y + b * X.y + c * B.y) / d });
+      }
+      webLines.push(pts);
+    }
     // A toe's side run is WEBBED (faces its neighbor) when the neighbor's neck center lies beyond the run's line, on its outward
     // side (the hull edge's normal angle t): seen from above one side of each inner toe; seen from the side neither (the neighbor
     // lies within the toe's outline), so both of an end toe's sides are the foot's edge then. No threshold.
@@ -1711,7 +1764,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       if (floating.size) pieces = trace(loops.filter((L) => !floating.has(L)));
       webLines.push(...pieces);
     }
-    skeletons.push({ J: onScreen(r.joints), bones: r.bones, rings: [...Object.values(ringIms), ...Object.values(ims)], sides, arcs, runs, webs: webLines });
+    skeletons.push({ J: onScreen(r.joints), bones: r.bones, lines: boneLines(r.joints, r.bones), rings: [...Object.values(ringIms), ...Object.values(ims)], sides, arcs, runs, webs: webLines });
   }
   return { t0, t1, fit, view, darkMode, shapes, shadows, stats, frameNo, projectPoint, camPos, forward: basis.forward, skeletons,
     pixelGround, basis, persp: projector.persp, casters, field: terrain && terrain.F, lamps,
@@ -1830,9 +1883,9 @@ function drawOverlay(ctx, F) {
   const { fit, view, darkMode, shapes } = F;
   if (F.skeletons && F.skeletons.length) {   // the figures' skeletons (temporary): red bones, joints as dots, over everything
     ctx.strokeStyle = ctx.fillStyle = '#ff0000'; ctx.lineWidth = 1.5 / fit; ctx.lineCap = 'round';
-    for (const { J, bones } of F.skeletons) {
+    for (const { J, lines } of F.skeletons) {
       ctx.beginPath();
-      for (const [a, b] of bones) if (J[a] && J[b]) { ctx.moveTo(J[a].x, J[a].y); ctx.lineTo(J[b].x, J[b].y); }
+      for (const [p, q] of lines) { ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); }
       ctx.stroke();
       for (const k in J) if (J[k]) { ctx.beginPath(); ctx.arc(J[k].x, J[k].y, 2.5 / fit, 0, Math.PI * 2); ctx.fill(); }
     }
