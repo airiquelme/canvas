@@ -10,6 +10,7 @@ import { bestBackend } from './gpu/backend.js';
 import { wind } from './illusion/wind.js';
 import { enableFly, updateFly, flyStatus, fly, walk } from './core/flyCamera.js';
 import { light, setSun } from './illusion/light.js';
+import { RIG } from './model/rig.js';
 
 const canvas = document.getElementById('game');
 // BACKENDS (illusion scenes, src/gpu/backend.js): WebGPU, WebGL2 or Canvas 2D, the best the browser runs unless ?backend= names
@@ -70,6 +71,7 @@ if (illusionScene) {
   else if (modelScene) {   // the rig (300 units tall) at the origin, seen from its front, the eye at its chest's height
     buildModelScene({ height: 300 });
     camera.target = { x: 0, y: 165, z: 0 }; camera.orbitAngle = 0; camera.height = 0;
+    camera.zoom = 1;   // (no magnification: the eye starts closer instead, below, so the fly speed suits the model at once)
   }
   else if (sceneName === 'pairs') { buildPairsScene(); strokes.on = true; }   // the pairs scene is about its borders
   else {   // the meadow: the eye 60 units over the ground, looking across it
@@ -148,7 +150,12 @@ let darkMode = false;
 // The illusion scene flies (flyCamera.js) instead of orbiting.
 if (illusionScene) enableFly(canvas, () => { pendingDraw = true; });
 if (worldScene) fly.speed = 600;
-if (modelScene) fly.speed = 90;   // (slow: the model is close; Q still runs 6x)
+if (modelScene) {
+  fly.speed = 90;   // (slow: the model is close; Q still runs 6x)
+  // the eye 700 / 1.7 units in front of the model (zoom 1 there frames it as zoom 1.7 did from the orbit's 700), same direction
+  const p = camera.position, t = camera.target, k = 1 / 1.7;
+  camera.position = { x: t.x + (p.x - t.x) * k, y: t.y + (p.y - t.y) * k, z: t.z + (p.z - t.z) * k };
+}
 if (meadowScene) { fly.ground = walkGround; walk.on = true; }   // starts walking, in third person (Enter: fly)
 let pendingDraw = true;
 
@@ -371,6 +378,15 @@ if (illusionScene) {
   if (meadowScene) {   // the wind (wind.js): the direction it blows toward, and how hard (x the grass's lean)
     row('Wind dir', 0, 360, Math.round(((wind.angle * 180) / Math.PI + 360) % 360), (a) => { wind.angle = a; }, { sun: false });
     row('Wind', 0, 200, Math.round(wind.strength * 100), (k) => { wind.strength = k; }, { unit: '%', scale: 0.01, sun: false });
+  }
+  if (modelScene) {   // the rig's TURNS (rig.js), within their anatomical ranges: the ankle's flex (+ toes down) and tilt (+ inversion)
+    const pose = {};
+    for (const j of RIG) for (const T of j.turns || []) {
+      row(`${j.name} ${T.name}`, T.range[0], T.range[1], 0, (deg) => {
+        (pose[j.name] = pose[j.name] || {})[T.name] = deg;
+        buildModelScene({ height: 300, pose });
+      }, { scale: 1, sun: false });
+    }
   }
   if (meadowScene) {   // grass from the patches' seeds (grass.js)
     const b = document.createElement('button');

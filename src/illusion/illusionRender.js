@@ -27,7 +27,7 @@ import { buildFigure, buildStaticFigure, BONES } from './figure.js';
 import { markSides, polylineSides, shownSamples, sampleOutline, curveRuns, MARK_COLOR } from './marks.js';
 import { player } from '../core/flyCamera.js';
 import { placeRig } from '../model/rig.js';
-import { projectedCircleEllipse, ellipseSupport, ellipsePoint } from '../core/geometry.js';
+import { projectedCircleEllipse, ellipseSupport, ellipsePoint, ellipseParam } from '../core/geometry.js';
 let frameSway = null;   // this frame's wind field (buildIllusionFrame), or null
 
 // One color per side (capsule: end arc 2, line, end arc 1, line), distinct from every fill.
@@ -154,7 +154,76 @@ function hullSides(E) {
   }
   return out;
 }
-export function buildModelScene({ height = 300 } = {}) {
+// The INNER common tangents of two screen ellipses (the two lines crossing between them): [{ p, q }], p on A, q on B; none when
+// they overlap. A line with normal angle t has A on its side up to it (support h_A(t)) and B beyond it (B's support toward -n is
+// -c): h_A(t) + h_B(t + PI) = 0, sampled round the circle (HULL_STEPS) and each sign change bisected.
+// The closed outline of the hull of some screen ellipses as points: each hull edge (hullSides) and, between two edges, the arc
+// of the ellipse they share (ARC_STEPS per radian, at least 2); one ellipse alone: its whole outline. Normal angles increase along
+// it (clockwise on screen).
+const ARC_STEPS = 12, ENV_EPS = 0.75;
+// `pts.edge`: the indices k whose segment to k + 1 is a hull EDGE (a straight common tangent), the others are arcs.
+function hullLoop(E) {
+  const H = hullSides(E), pts = [];
+  pts.edge = new Set();
+  if (!H.length) { for (let k = 0; k < 48; k++) pts.push(ellipsePoint(E[0], (k / 48) * 2 * Math.PI)); return pts; }
+  for (let k = 0; k < H.length; k++) {
+    const e = H[k], f = H[(k + 1) % H.length], d = ((((f.t - e.t) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)) || 2 * Math.PI;
+    pts.edge.add(pts.length);
+    (pts.pair = pts.pair || {})[pts.length] = [e.i, e.j];   // (the edge's two ellipses, as indices into E)
+    pts.push(e.p, e.q);
+    const m = Math.max(2, Math.ceil(d * ARC_STEPS));
+    for (let s = 1; s < m; s++) pts.push(ellipsePoint(E[e.j], e.t + (d * s) / m));
+  }
+  return pts;
+}
+// The distance from point a to the segment p q.
+const ON_BLUE_PX = 1;
+function segDist(a, p, q) {
+  const dx = q.x - p.x, dy = q.y - p.y, l2 = dx * dx + dy * dy;
+  const t = l2 > 0 ? Math.max(0, Math.min(1, ((a.x - p.x) * dx + (a.y - p.y) * dy) / l2)) : 0;
+  return Math.hypot(a.x - p.x - t * dx, a.y - p.y - t * dy);
+}
+// Whether q lies inside the closed polygon L (any shape: nonzero winding) by more than eps from its outline.
+function insidePoly(L, q, eps) {
+  let w = 0;
+  for (let k = 0; k < L.length; k++) {
+    const a = L[k], b = L[(k + 1) % L.length];
+    if (segDist(q, a, b) < eps) return false;
+    if (a.y <= q.y) { if (b.y > q.y && (b.x - a.x) * (q.y - a.y) - (q.x - a.x) * (b.y - a.y) > 0) w++; }
+    else if (b.y <= q.y && (b.x - a.x) * (q.y - a.y) - (q.x - a.x) * (b.y - a.y) < 0) w--;
+  }
+  return w !== 0;
+}
+// Whether q lies inside the convex loop (hullLoop's order) by more than eps from every edge.
+function insideConvex(L, q, eps) {
+  let area = 0;
+  for (let k = 0; k < L.length; k++) { const a = L[k], b = L[(k + 1) % L.length]; area += a.x * b.y - b.x * a.y; }
+  const sg = area > 0 ? 1 : -1;
+  for (let k = 0; k < L.length; k++) {
+    const a = L[k], b = L[(k + 1) % L.length], dx = b.x - a.x, dy = b.y - a.y, l = Math.hypot(dx, dy);
+    if (l < 1e-9) continue;
+    if ((sg * (dx * (q.y - a.y) - dy * (q.x - a.x))) / l < eps) return false;
+  }
+  return true;
+}
+// The key of a picked `away` side: its pair and its away vector (rig.js resolves the same joints to the same vector).
+const sideKey = (a, b, w) => `${a}|${b}|${w.x.toFixed(4)},${w.y.toFixed(4)},${w.z.toFixed(4)}`;
+function innerTangents(A, B) {
+  const f = (t) => ellipseSupport(A, t) + ellipseSupport(B, t + Math.PI), out = [], step = (2 * Math.PI) / HULL_STEPS;
+  let t0 = 0, f0 = f(0);
+  for (let n = 1; n <= HULL_STEPS; n++) {
+    const t1 = n * step, f1 = f(t1);
+    if ((f0 < 0) !== (f1 < 0)) {
+      let lo = t0, hi = t1, flo = f0;
+      for (let k = 0; k < 40; k++) { const m = (lo + hi) / 2, fm = f(m); if ((fm < 0) === (flo < 0)) { lo = m; flo = fm; } else hi = m; }
+      const t = (lo + hi) / 2;
+      out.push({ p: ellipsePoint(A, t), q: ellipsePoint(B, t + Math.PI) });
+    }
+    t0 = t1; f0 = f1;
+  }
+  return out;
+}
+export function buildModelScene({ height = 300, pose = {} } = {}) {   // (pose: rig.js placeRig's)
   objects.length = 0;
   skipped = 0;
   terrain = null;
@@ -162,7 +231,7 @@ export function buildModelScene({ height = 300 } = {}) {
   sky.on = false;
   lamps.length = 0;
   rigs.length = 0;
-  rigs.push(placeRig({ height, x: 0, y: 0, z: 0, yaw: 0 }));
+  rigs.push(placeRig({ height, x: 0, y: 0, z: 0, yaw: 0, pose }));
   tree = null;
 }
 
@@ -1416,7 +1485,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
   // edges of its outline, the hull of its parts' images: hullSides)
   outlineProj = projector.persp;
   for (const r of rigs) {
-    const ims = {}, sides = [];
+    const ims = {}, sides = [], picked = new Map();   // (picked: each `away` side drawn, by sideKey, for the outlines)
     const X = { x: 1, y: 0, z: 0 }, Y = { x: 0, y: 1, z: 0 }, Z = { x: 0, y: 0, z: 1 };
     for (const b of r.balls || []) {
       if (depthOf(b.center) - b.radius <= NEAR) continue;
@@ -1427,9 +1496,11 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
     for (const g of r.rings || []) if (depthOf(g.center) - g.radius > NEAR) ringIms[g.name] = projectedCircleEllipse(g.center, g.radius, g, projectPoint);
     for (const S of r.solids || []) {
       if (S.sides) {   // (its named pairs: the side of their own outline facing `away`)
-        for (const { a, b, away } of S.sides) {
+        for (const { a, b, away, cross, both } of S.sides) {
           const A = ims[a], B = ims[b];
           if (!A || !B) continue;
+          if (cross) { for (const E of innerTangents(A, B)) sides.push([E.p, E.q, S.name, a, b]); continue; }
+          if (both) { for (const E of hullSides([A, B])) sides.push([E.p, E.q, S.name, a, b]); continue; }
           const W0 = projector.toCamera(r.joints[a]), W1 = projector.toCamera({ x: r.joints[a].x + away.x, y: r.joints[a].y + away.y, z: r.joints[a].z + away.z });
           const W = { x: W1.x - W0.x, y: W1.y - W0.y, z: W1.z - W0.z };
           let best = null, bs = -Infinity;
@@ -1437,7 +1508,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
             const sc = outlineFacing(E, W);
             if (sc > bs) { bs = sc; best = E; }
           }
-          if (best) sides.push([best.p, best.q, S.name, a, b]);
+          if (best) { sides.push([best.p, best.q, S.name, a, b]); picked.set(sideKey(a, b, away), best); }
         }
         continue;
       }
@@ -1445,7 +1516,202 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       if (parts.some(([, e]) => !e)) continue;   // (a part behind the eye)
       for (const { i, j, p, q } of hullSides(parts.map(([, e]) => e))) sides.push([p, q, S.name, parts[i][0], parts[j][0]]);   // (its solid and parts: for tools)
     }
-    skeletons.push({ J: onScreen(r.joints), bones: r.bones, rings: [...Object.values(ringIms), ...Object.values(ims)], sides });
+    // OUTLINES (green, dashed): per { ball, from } the arc of ball's image between the two joining lines' ends (the stretch of
+    // normal angles where ball's support is the larger: from the edge entering it to the edge leaving it), as its own parameter
+    // { along, until, away }: the picked side along [a, b] from its end on b back to where it crosses until [c, d]'s side on the
+    // same side of the screen (the two segments' crossing; when they don't cross, from its end on a's circle)
+    const arcs = [], runs = [];
+    const runsOf = {}, webs = [];   // (runsOf: each toe's side runs, { p: the neck end, q: the tip end }, for the webs)
+    const chains = [];
+    const envelopes = [];
+    const archs = [];
+    for (const { ball, from, along, until, away, web, depth, toe, other, chain, envelope, minus, arch, draw, part, webs: withWebs, joined } of r.outlines || []) {
+      if (web) { webs.push({ web, depth, part }); continue; }
+      if (chain) { chains.push({ toe, other, chain }); continue; }
+      if (envelope) { envelopes.push({ envelope, minus, withWebs, joined }); continue; }
+      if (arch) { archs.push(arch); continue; }
+      if (along) {
+        // (U: of the until pair's two sides, the one on L's side on screen, its outward normal nearest L's: picking it by `away`
+        // too put the two on opposite sides in views where up and down are nearly across the screen, crossing along the toe)
+        // (no `away`: both sides of the pair, each its own run)
+        const C = ims[until[0]], D = ims[until[1]], E0s = away ? [picked.get(sideKey(along[0], along[1], away))].filter(Boolean)
+          : ims[along[0]] && ims[along[1]] ? hullSides([ims[along[0]], ims[along[1]]]) : [];
+        for (const E0 of E0s) {
+        const L = E0.i === 0 ? E0 : { ...E0, p: E0.q, q: E0.p };   // (p on a's circle, q on b's: a hull edge runs from ball i to j)
+        let U = null, ud = Infinity;
+        if (C && D) for (const E of hullSides([C, D])) {
+          const d = Math.abs(Math.atan2(Math.sin(E.t - L.t), Math.cos(E.t - L.t)));
+          if (d < ud) { ud = d; U = E; }
+        }
+        let s = 0;   // (where on L, p -> q, the SEGMENTS cross; none (nearly parallel lines meet anywhere): L's own start, on c's circle)
+        if (U) {
+          const dx = L.q.x - L.p.x, dy = L.q.y - L.p.y, ex = U.q.x - U.p.x, ey = U.q.y - U.p.y, den = dx * ey - dy * ex;
+          if (Math.abs(den) > 1e-9) {
+            const wx = U.p.x - L.p.x, wy = U.p.y - L.p.y, t = (wx * ey - wy * ex) / den, u = (wx * dy - wy * dx) / den;
+            if (t >= 0 && t <= 1 && u >= 0 && u <= 1) s = t;
+          }
+        }
+        const run = [{ x: L.p.x + s * (L.q.x - L.p.x), y: L.p.y + s * (L.q.y - L.p.y) }, L.q];
+        if (draw !== false) runs.push(run);
+        (runsOf[along[1]] = runsOf[along[1]] || []).push({ p: run[0], q: run[1], neck: along[0], t: L.t });
+        }
+        continue;
+      }
+      const A = ims[from], B = ims[ball];
+      if (!A || !B) continue;
+      const E = hullSides([A, B]), enter = E.find((q) => q.j === 1), leave = E.find((q) => q.i === 1);
+      if (!enter || !leave) continue;   // (one circle covers the other)
+      const a0 = ellipseParam(B, enter.t), d = (((ellipseParam(B, leave.t) - a0) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+      arcs.push({ e: B, a0, a1: a0 + d });
+    }
+    // WEBS: per neighboring pair of toes, each toe's run whose neck end is nearer the other toe's neck (its facing side), and the
+    // half ellipse from one end to the other: center the ends' middle M, semi-diameters U = A - M and V = depth |U| along the two
+    // runs' mean direction from tip to neck; sampled (a polyline, drawn dashed)
+    const webLines = [];
+    // A toe's side run is WEBBED (faces its neighbor) when the neighbor's neck center lies beyond the run's line, on its outward
+    // side (the hull edge's normal angle t): seen from above one side of each inner toe; seen from the side neither (the neighbor
+    // lies within the toe's outline), so both of an end toe's sides are the foot's edge then. No threshold.
+    const webbed = (run, c) => (c.x - run.p.x) * Math.cos(run.t) + (c.y - run.p.y) * Math.sin(run.t) > 0;
+    const webParts = [];   // (webs that are parts of a union: { pts, close: [knuckle, knuckle] })
+    for (const { web: [ta, tb], depth, part } of webs) {
+      const RA = runsOf[ta], RB = runsOf[tb];
+      if (!RA || !RB) continue;
+      const na = ims[RA[0].neck], nb = ims[RB[0].neck];
+      if (!na || !nb) continue;
+      const near = (R, c) => R.reduce((best, q) => (Math.hypot(q.p.x - c.x, q.p.y - c.y) < Math.hypot(best.p.x - c.x, best.p.y - c.y) ? q : best));
+      const A = near(RA, nb.center), B = near(RB, na.center);
+      if (!webbed(A, nb.center) || !webbed(B, na.center)) continue;   // (no side faces the other toe: seen from the side, no web)
+      const M = { x: (A.p.x + B.p.x) / 2, y: (A.p.y + B.p.y) / 2 }, U = { x: A.p.x - M.x, y: A.p.y - M.y }, ul = Math.hypot(U.x, U.y);
+      if (ul < 0.5) continue;
+      const unit = (v) => { const l = Math.hypot(v.x, v.y) || 1; return { x: v.x / l, y: v.y / l }; };
+      const da = unit({ x: A.p.x - A.q.x, y: A.p.y - A.q.y }), db = unit({ x: B.p.x - B.q.x, y: B.p.y - B.q.y }), d = unit({ x: da.x + db.x, y: da.y + db.y });
+      const V = { x: d.x * depth * ul, y: d.y * depth * ul }, pts = [];
+      for (let n = 0; n <= 32; n++) { const t = (n / 32) * Math.PI; pts.push({ x: M.x + U.x * Math.cos(t) + V.x * Math.sin(t), y: M.y + U.y * Math.cos(t) + V.y * Math.sin(t) }); }
+      if (part) webParts.push({ pts, close: part }); else webLines.push(pts);
+    }
+    // EDGES past the toes: from the toe's run farther from `other`'s neck, along the chain's circles on that side of the screen:
+    // per pair the side of their outline whose outward normal is nearest the last one's; at each inner circle, the two sides'
+    // crossing when the segments cross, else round the circle between their tangent points (the short way)
+    const angDiff = (a, b) => Math.atan2(Math.sin(b - a), Math.cos(b - a));
+    for (const { toe, other, chain } of chains) {
+      const R0 = runsOf[toe], no = runsOf[other] && ims[runsOf[other][0].neck];
+      if (!R0 || !no || chain.some((n) => !ims[n])) continue;
+      for (const far of R0) {
+      if (webbed(far, no.center)) continue;   // (the side facing the other toe: the web's, not the foot's edge)
+      const pts = [far.p];
+      let t = far.t, prev = null;
+      for (let k = 0; k + 1 < chain.length; k++) {
+        const A = ims[chain[k]], B = ims[chain[k + 1]];
+        let E = null, ed = Infinity;
+        for (const c of hullSides([A, B])) { const d = Math.abs(angDiff(t, c.t)); if (d < ed) { ed = d; E = c; } }
+        if (!E) break;
+        const P = E.i === 0 ? E.p : E.q, Q = E.i === 0 ? E.q : E.p;   // (P on A, Q on B)
+        if (prev) {   // (at A, an inner circle: the crossing of the last side and this one, else A's arc between them)
+          const dx = prev.Q.x - prev.P.x, dy = prev.Q.y - prev.P.y, ex = Q.x - P.x, ey = Q.y - P.y, den = dx * ey - dy * ex;
+          let hit = null;
+          if (Math.abs(den) > 1e-9) {
+            const wx = P.x - prev.P.x, wy = P.y - prev.P.y, s = (wx * ey - wy * ex) / den, u = (wx * dy - wy * dx) / den;
+            if (s >= 0 && s <= 1 && u >= 0 && u <= 1) hit = { x: prev.P.x + s * dx, y: prev.P.y + s * dy };
+          }
+          if (hit) pts.push(hit);
+          else {
+            pts.push(prev.Q);
+            const dt = angDiff(prev.t, E.t);
+            for (let n = 1; n <= 12; n++) pts.push(ellipsePoint(A, prev.t + (dt * n) / 12));
+          }
+        }   // (k = 0: the run's end lies on the neck - knuckle side already, the line starts there)
+        prev = { P, Q, t: E.t };
+        t = E.t;
+      }
+      if (prev) pts.push(prev.Q);
+      if (pts.length > 1) webLines.push(pts);
+      }
+    }
+    // ARCHES: a cubic from P0, `start` along the `from` side from its first ball (heading along it, away from that ball), to P3,
+    // `end` along the `to` side from its second ball (arriving along it, toward that ball); handles `handle` x |P3 - P0|; while
+    // `facing` faces the eye
+    for (const { from, to, away, facing, at, start, end, handle } of archs) {
+      if (facing.x * (camPos.x - at.x) + facing.y * (camPos.y - at.y) + facing.z * (camPos.z - at.z) <= 0) continue;
+      const E1 = picked.get(sideKey(from[0], from[1], away)), E2 = picked.get(sideKey(to[0], to[1], away));
+      if (!E1 || !E2) continue;
+      const H = E1.i === 0 ? E1.p : E1.q, O = E1.i === 0 ? E1.q : E1.p;   // (the from side: on its first ball, on its second)
+      const K = E2.i === 0 ? E2.p : E2.q, Pd = E2.i === 0 ? E2.q : E2.p;   // (the to side: on its first ball, on its second)
+      const unit = (x, y) => { const l = Math.hypot(x, y) || 1; return { x: x / l, y: y / l }; };
+      const P0 = { x: H.x + start * (O.x - H.x), y: H.y + start * (O.y - H.y) }, d1 = unit(O.x - H.x, O.y - H.y);
+      const P3 = { x: Pd.x + end * (K.x - Pd.x), y: Pd.y + end * (K.y - Pd.y) }, d2 = unit(Pd.x - K.x, Pd.y - K.y);
+      const h = handle * Math.hypot(P3.x - P0.x, P3.y - P0.y);
+      if (h < 0.5) continue;
+      const P1 = { x: P0.x + d1.x * h, y: P0.y + d1.y * h }, P2 = { x: P3.x - d2.x * h, y: P3.y - d2.y * h }, pts = [];
+      for (let n = 0; n <= 32; n++) {
+        const t = n / 32, u = 1 - t, a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, e = t * t * t;
+        pts.push({ x: a * P0.x + b * P1.x + c * P2.x + e * P3.x, y: a * P0.y + b * P1.y + c * P2.y + e * P3.y });
+      }
+      webLines.push(pts);
+    }
+    // ENVELOPES: the envelope's hull outline (hullLoop) where its points are not inside any `minus` hull (inset by ENV_EPS px, so
+    // a stretch the two outlines share, a pad's arc, is kept), as open runs
+    // An envelope may be a UNION of hulls ([[balls], [balls], ...]: the rear foot and each malleolus with the ankle): each hull's
+    // outline is kept where it is inside none of the OTHER hulls nor the minus ones, so the lumps bulge out of the foot's outline
+    // along their own lines. Where a kept stretch meets a cut, the segment is cut where it enters (bisected), not at a sample.
+    // ONLY OVER WHAT IS DRAWN: a hull edge is kept only when it lies on a blue side drawn this frame (both its ends within
+    // ON_BLUE_PX of one), so no green line crosses where no blue line is (the arch: the heel - big pad edge); arcs are on the
+    // purple circles themselves.
+    const onBlue = (a, b) => sides.some(([p, q]) => segDist(a, p, q) < ON_BLUE_PX && segDist(b, p, q) < ON_BLUE_PX);
+    // (`withWebs`: the webs' regions, each its curve closed through the two knuckles' centers, are parts too: only their curve is
+    // drawn, inside tests by winding; a part whose circles are not all on screen is left out)
+    for (const { envelope, minus, withWebs, joined } of envelopes) {
+      const joinedSet = new Set(joined || []);
+      const im = (n) => ims[n] || ringIms[n];   // (balls or rings)
+      const named = (typeof envelope[0] === 'string' ? [envelope] : envelope).filter((g) => g.every((n) => im(n)));
+      const loops = named.map((g) => { const L = hullLoop(g.map(im)); L.names = g; return L; }), cuts = minus.map((g) => g.map(im)).filter((g) => g.every((e) => e)).map(hullLoop);
+      if (withWebs) for (const { pts, close } of webParts) {
+        const a = ims[close[0]], b = ims[close[1]];
+        if (!a || !b) continue;
+        const loop = [...pts, b.center, a.center];
+        loop.free = pts.length - 1;   // (segments 0 .. free - 1: the curve, drawn; the closing ones never)
+        loops.push(loop);
+      }
+      const inside = (L, q) => (L.free ? insidePoly(L, q, ENV_EPS) : insideConvex(L, q, ENV_EPS));
+      // (traced with the given parts; a web's curve is kept only when both its ends meet the rest of the outline: where the toes
+      // overlap on screen, seen from the front or the back, their sides are inside each other and a web would float alone. Such a
+      // web is then LEFT OUT and the outline traced again without it: it had cut the toes' sides behind it.)
+      const trace = (parts) => {
+        const pieces = [];
+        parts.forEach((loop, li) => {
+          const others = [...parts.filter((_, k) => k !== li), ...cuts], out = (q) => !others.some((c) => inside(c, q));
+          const edge = (a, b) => {   // (a kept, b not: the point between them where the cut starts)
+            let lo = 0, hi = 1;
+            for (let k = 0; k < 24; k++) { const m = (lo + hi) / 2; if (out({ x: a.x + m * (b.x - a.x), y: a.y + m * (b.y - a.y) })) lo = m; else hi = m; }
+            return { x: a.x + lo * (b.x - a.x), y: a.y + lo * (b.y - a.y) };
+          };
+          const keep = loop.map(out), n = loop.length;
+          // (an edge between two of the envelope's `joined` balls (the touching knuckles: the closed pad's front) is allowed too)
+          const joinedEdge = (k) => { const pr = loop.pair && loop.pair[k]; return !!pr && joinedSet.has(loop.names[pr[0]]) && joinedSet.has(loop.names[pr[1]]); };
+          const ok = loop.map((a, k) => (loop.free ? k < loop.free : !loop.edge.has(k) || joinedEdge(k) || onBlue(a, loop[(k + 1) % n])));
+          // (per segment k -> k + 1: drawn whole, from its start to the cut, from the cut to its end, or not; runs of drawn ones)
+          let start = 0;
+          while (start < n && keep[start] && ok[(start - 1 + n) % n]) start++;   // (begin where a run can't come from behind)
+          if (start === n) { const all = [...loop, loop[0]]; all.loop = loop; pieces.push(all); return; }
+          let cur = null;
+          const close = () => { if (cur && cur.length > 1) { cur.loop = loop; pieces.push(cur); } cur = null; };
+          for (let m = 0; m < n; m++) {
+            const k = (start + m) % n, a = loop[k], b = loop[(k + 1) % n], ka = keep[k], kb = keep[(k + 1) % n];
+            if (!ok[k] || (!ka && !kb)) { close(); continue; }
+            if (ka && kb) { if (!cur) cur = [a]; cur.push(b); continue; }
+            if (ka) { if (!cur) cur = [a]; cur.push(edge(a, b)); close(); continue; }
+            close(); cur = [edge(b, a), b];
+          }
+          close();
+        });
+        return pieces;
+      };
+      let pieces = trace(loops);
+      const rest = pieces.filter((p) => !p.loop.free), meets = (q) => rest.some((p) => p.some((a, k) => k + 1 < p.length && segDist(q, a, p[k + 1]) < 2));
+      const floating = new Set(pieces.filter((p) => p.loop.free && !(meets(p[0]) && meets(p.at(-1)))).map((p) => p.loop));
+      if (floating.size) pieces = trace(loops.filter((L) => !floating.has(L)));
+      webLines.push(...pieces);
+    }
+    skeletons.push({ J: onScreen(r.joints), bones: r.bones, rings: [...Object.values(ringIms), ...Object.values(ims)], sides, arcs, runs, webs: webLines });
   }
   return { t0, t1, fit, view, darkMode, shapes, shadows, stats, frameNo, projectPoint, camPos, forward: basis.forward, skeletons,
     pixelGround, basis, persp: projector.persp, casters, field: terrain && terrain.F, lamps,
@@ -1581,6 +1847,20 @@ function drawOverlay(ctx, F) {
     ctx.beginPath();
     for (const { sides } of F.skeletons) if (sides) for (const [p, q] of sides) { ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); }
     ctx.stroke();
+    ctx.strokeStyle = '#39ff14';   // (the OUTLINES: bright green, dashed, a little thicker: the lines to render with)
+    ctx.lineWidth = 2.5 / fit;
+    ctx.setLineDash([6 / fit, 4 / fit]);
+    ctx.beginPath();
+    for (const { runs } of F.skeletons) if (runs) for (const [p, q] of runs) { ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); }
+    for (const { webs } of F.skeletons) if (webs) for (const pts of webs) { ctx.moveTo(pts[0].x, pts[0].y); for (const q of pts) ctx.lineTo(q.x, q.y); }
+    for (const { arcs } of F.skeletons) if (arcs) for (const { e, a0, a1 } of arcs) {
+      const ca = Math.cos(e.angle), sa = Math.sin(e.angle), x = e.a * Math.cos(a0), y = e.b * Math.sin(a0);
+      ctx.moveTo(e.center.x + x * ca - y * sa, e.center.y + x * sa + y * ca);
+      ctx.ellipse(e.center.x, e.center.y, e.a, Math.max(e.b, 1e-6), e.angle, a0, a1);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.lineWidth = 1.5 / fit;
     ctx.strokeStyle = ctx.fillStyle = '#ff0000';
   }
   if (F.groundEdit) {   // the grid's aim (main.js: E digs, R places at the screen's center)
