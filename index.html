@@ -6,6 +6,11 @@
 </head>
 <body style="margin:0; overflow:hidden; background:#ffffff;">
   <canvas id="game"></canvas>
+  <!-- LOADING SCREEN (main.js): shown from the first paint until the scene is built, precomputed and warmed up -->
+  <div id="loading" style="position:fixed; inset:0; z-index:50; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; background:#ffffff; font:16px sans-serif; color:#333;">
+    <div style="font-size:20px;">Loading</div>
+    <div id="loadingStep" style="color:#777;">Starting</div>
+  </div>
   <button id="pauseBtn" style="position:fixed; top:16px; left:16px; z-index:10; padding:8px 16px; font-size:14px; font-family:sans-serif; background:#333; color:#fff; border:1px solid #555; border-radius:6px; cursor:pointer;">Pause</button>
   <button id="themeBtn" style="position:fixed; top:16px; left:110px; z-index:10; padding:8px 16px; font-size:14px; font-family:sans-serif; background:#333; color:#fff; border:1px solid #555; border-radius:6px; cursor:pointer;">Dark mode</button>
   <button id="debugBtn" style="position:fixed; top:16px; left:230px; z-index:10; padding:8px 16px; font-size:14px; font-family:sans-serif; background:#333; color:#fff; border:1px solid #555; border-radius:6px; cursor:pointer;">Debug: off</button>
@@ -15,7 +20,7 @@
     <span id="angleLabel" style="min-width:48px; text-align:right; font-family:monospace;">0.000</span>
   </div>
   <button id="focusBtn" style="position:fixed; top:16px; left:340px; z-index:10; padding:8px 16px; font-size:14px; font-family:sans-serif; background:#333; color:#fff; border:1px solid #555; border-radius:6px; cursor:pointer;">Focus: off</button>
-  <button id="strokeBtn" style="position:fixed; top:16px; left:450px; z-index:10; padding:8px 16px; font-size:14px; font-family:sans-serif; background:#333; color:#fff; border:1px solid #555; border-radius:6px; cursor:pointer;">Strokes: on</button>
+  <button id="fillBtn" style="position:fixed; top:16px; left:450px; z-index:10; padding:8px 16px; font-size:14px; font-family:sans-serif; background:#333; color:#fff; border:1px solid #555; border-radius:6px; cursor:pointer;">Fill: on</button>
   <button id="lightBtn" style="position:fixed; top:16px; left:560px; z-index:10; padding:8px 16px; font-size:14px; font-family:sans-serif; background:#333; color:#fff; border:1px solid #555; border-radius:6px; cursor:pointer;">Light: on</button>
   <div id="roundBox" style="position:fixed; left:16px; bottom:64px; z-index:10; display:none; align-items:center; gap:12px; font:14px sans-serif; background:rgba(51,51,51,0.85); color:#fff; padding:8px 12px; border-radius:6px;">
     <span>Roundness</span>

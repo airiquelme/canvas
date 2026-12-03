@@ -1,6 +1,6 @@
 // Entry point: canvas setup, UI buttons, animation loop. See CLAUDE.md.
 import { camera, getCameraPosition, computeViewBasis, makeProjector } from './core/camera.js';
-import { debug, focus, strokes, lighting, DESIGN_WIDTH, DESIGN_HEIGHT } from './config.js';
+import { debug, focus, strokes, skinFill, lighting, DESIGN_WIDTH, DESIGN_HEIGHT } from './config.js';
 import { buildBasicScene, buildFullScene, buildShellScene, nodes, meshes } from './scene.js';
 import { render } from './meshes/render.js';
 import { renderShells } from './shells/shellRender.js';
@@ -10,9 +10,20 @@ import { bestBackend } from './gpu/backend.js';
 import { wind } from './illusion/wind.js';
 import { enableFly, updateFly, flyStatus, fly, walk } from './core/flyCamera.js';
 import { light, setSun } from './illusion/light.js';
-import { RIG } from './model/rig.js';
+import { RIG, precomputeRig } from './model/rig.js';
 
 const canvas = document.getElementById('game');
+// THE LOADING SCREEN (index.html #loading, 2026-12-02): everything that can be done before the first frame is done behind it, each
+// step named: the renderer, the scene, the precomputations (rig.js precomputeRig), then WARM-UP FRAMES (`warmUp`, below): a few
+// frames drawn from varied views and waited for, so the shaders / pipelines are compiled and the hot code optimized before the
+// first visible frame (measured: WebGPU's first frame took 0.6 s to compile its pipelines, WebGL2's 80 ms; the JS took about 5
+// frames to reach its speed).
+const loadingStep = document.getElementById('loadingStep');
+async function loadStep(text) {   // (shows the step and lets the page paint it)
+  if (loadingStep) loadingStep.textContent = text;
+  await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
+}
+await loadStep('Starting the renderer');
 // BACKENDS (illusion scenes, src/gpu/backend.js): WebGPU, WebGL2 or Canvas 2D, the best the browser runs unless ?backend= names
 // one. A GPU backend draws on its own canvas under #game, which then only holds the overlay (Debug view, the ground edit's aim)
 // on a transparent background; with Strokes on (no GPU path yet) the frame is drawn in Canvas 2D on #game.
@@ -63,6 +74,8 @@ const meadowScene = illusionScene && !['world', 'sheets', 'pairs', 'patch', 'mod
 const animScene = worldScene || meadowScene;   // scenes with movers (animated every frame)
 // The world's size, set by the panel's sliders (illusion world only).
 const worldOpts = { count: 3000, curved: 100, movers: 200, walls: 48, sheets: 600 };
+if (modelScene) { await loadStep('Precomputing the rig'); precomputeRig(); }
+await loadStep('Building the scene');
 if (illusionScene) {
   camera.height = 120;
   if (worldScene) buildWorldScene(worldOpts);
@@ -328,17 +341,13 @@ if (focusBtn) {
   focusBtn.addEventListener('click', () => { focus.on = !focus.on; applyFocus(); label(); drawFrame(); });
 }
 
-const strokeBtn = document.getElementById('strokeBtn');
-if (strokeBtn) {
-  const label = () => { strokeBtn.textContent = strokes.on ? 'Strokes: on' : 'Strokes: off'; strokeBtn.style.background = strokes.on ? '#1b5e20' : '#333'; };
+// the Fill button (replaced the Strokes button, 2026-12-01: Strokes now stay off except in the pairs scene): the model scene's
+// skin fill on / off, the lines alone for clarity
+const fillBtn = document.getElementById('fillBtn');
+if (fillBtn) {
+  const label = () => { fillBtn.textContent = skinFill.on ? 'Fill: on' : 'Fill: off'; fillBtn.style.background = skinFill.on ? '#1b5e20' : '#333'; };
   label();
-  strokeBtn.addEventListener('click', () => {
-    strokes.on = !strokes.on;
-    // Strokes draw with Canvas 2D, which can't shade the ground per pixel: the meadow is rebuilt with shade parts (and back)
-    const pixel = !!gpu && !strokes.on;
-    if (meadowScene && groundShade.pixel !== pixel) { groundShade.pixel = pixel; buildMeadowScene(); }
-    label(); drawFrame();
-  });
+  fillBtn.addEventListener('click', () => { skinFill.on = !skinFill.on; label(); drawFrame(); });
 }
 
 const lightBtn = document.getElementById('lightBtn');
@@ -518,4 +527,34 @@ function loop(timestamp) {
   }
   requestAnimationFrame(loop);
 }
+// WARM-UP (behind the loading screen): frames from varied views, each waited for on the GPU, then the camera put back
+async function warmUp() {
+  if (!illusionScene) return;
+  const pos = { ...camera.position }, tgt = { ...camera.target };
+  const views = [];
+  if (modelScene) {   // round the feet at every detail tier (foot about 400, 220, 110, 45, 15 px long) and from above / below
+    const T = { x: 0, y: 8, z: 0 };
+    [40, 75, 150, 360, 1100].forEach((D, i) => [0.3, 2.2, 4.1].forEach((a, j) => {
+      const el = [0.5, -0.2, 1.1][(i + j) % 3];
+      views.push({ target: T, position: { x: T.x + D * Math.cos(el) * Math.cos(a), y: T.y + D * Math.sin(el), z: T.z + D * Math.cos(el) * Math.sin(a) } });
+    }));
+  } else {   // turning round where the eye starts
+    for (let k = 0; k < 8; k++) {
+      const a = (k / 8) * 2 * Math.PI, dx = tgt.x - pos.x, dz = tgt.z - pos.z;
+      views.push({ position: pos, target: { x: pos.x + dx * Math.cos(a) - dz * Math.sin(a), y: tgt.y, z: pos.z + dx * Math.sin(a) + dz * Math.cos(a) } });
+    }
+  }
+  const t0 = performance.now();
+  for (const v of views) {
+    camera.position = { ...v.position }; camera.target = { ...v.target };
+    drawFrame();
+    if (gpu) await (gpu.readPixel ? gpu.readPixel() : gpu.sync ? gpu.sync() : null);
+  }
+  camera.position = pos; camera.target = tgt;
+  console.log(`warm-up: ${views.length} frames in ${(performance.now() - t0).toFixed(0)} ms`);
+}
+await loadStep('Warming up');
+await warmUp();
+pendingDraw = true;
+{ const L = document.getElementById('loading'); if (L) L.remove(); }
 requestAnimationFrame(loop);

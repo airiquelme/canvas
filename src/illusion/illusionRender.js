@@ -2,7 +2,7 @@
 // as flat shapes that only have to look right from the camera (shape.js), not a 3D body sorted by depth.
 // Objects are 2-node meshes: capsules (capsule.js) or tubes bent through a point (curve.js), and sheets (sheet.js: panels, discs,
 // ribbons, two-sided), drawn back to front by the mean depth of their points. Borders (each side stroked in its own color) only with the Strokes button.
-import { debug, strokes, DESIGN_WIDTH, DESIGN_HEIGHT, LINE_PX } from '../config.js';
+import { debug, strokes, skinFill, DESIGN_WIDTH, DESIGN_HEIGHT, LINE_PX } from '../config.js';
 import { camera, getCameraPosition, computeViewBasis, worldToCamera, makeProjector } from '../core/camera.js';
 import { applyDesignSpaceTransform } from '../core/canvas.js';
 import { drawShape, tracePath, traceSide, sideStart, pointOnEllipse, line } from './shape.js';
@@ -23,10 +23,10 @@ import { drawSky } from './sky.js';
 import { lamps, lampAt, lampTone } from './lamps.js';
 import { clipLoopNear } from './patch.js';
 import { windAt } from './wind.js';
-import { buildFigure, buildStaticFigure, BONES } from './figure.js';
+import { buildFigure, buildStaticFigure, BONES, SKIN } from './figure.js';
 import { markSides, polylineSides, shownSamples, sampleOutline, curveRuns, MARK_COLOR } from './marks.js';
 import { player } from '../core/flyCamera.js';
-import { placeRig } from '../model/rig.js';
+import { placeRig, precomputeRig } from '../model/rig.js';
 import { projectedCircleEllipse, ellipseSupport, ellipsePoint, ellipseParam } from '../core/geometry.js';
 let frameSway = null;   // this frame's wind field (buildIllusionFrame), or null
 
@@ -121,11 +121,89 @@ export function buildMeadowScene(opts = {}) {
 // ?scene=model: the MODEL SCENE, where figures are to be built with one streamlined technique (src/model/). So far only a rig
 // (rig.js): its skeleton drawn as red lines (the overlay), nothing else in the scene. `rigs`: the placed rigs ({ joints, bones }).
 const rigs = [];
+export const __rigs = () => rigs;   // (tools)
 // The edges of the convex hull of some screen ellipses (whole: { center, a, b, angle }; a ring seen edge-on may be a sliver):
 // [{ i, j, p, q }]: the common tangent from ellipse i's point p to j's q, wherever the hull's outline goes from i to j. The hull's
-// support is the largest of theirs; it is sampled round the circle (HULL_STEPS), and each change of the largest is bisected to the
-// exact angle where the two supports are equal (no closed-form quartic: it loses roots for thin ellipses).
-const HULL_STEPS = 720;
+// support is the largest of theirs; each change of the largest is bisected to the exact angle where the two supports are equal
+// (no closed-form quartic: it loses roots for thin ellipses).
+// ADAPTIVE (2026-12-02; was 720 fixed samples, 73% of the model scene's frame): HULL_COARSE (32) samples, and an interval whose two
+// ends have the same largest ellipse k is kept whole only when no other ellipse i can pass k inside it: d = h_i - h_k has
+// d'' = rho_i - rho_k - d (h + h'' = rho, the radius of curvature, at most a^2 / b), |d'| <= |c_i - c_k| + a_i + a_k, so on an
+// interval of width dt, max d <= max(d0, d1) + M dt^2 / 8 with M = rho_i + rho_k + max|d|; else it is halved (down to HULL_MIN).
+// An interval whose ends differ is halved down to HULL_FINE, then bisected. Thin ellipses' b is floored at HULL_THIN px for the
+// bound (a sliver's sharp tip would split everything; off by far less than a pixel).
+const HULL_STEPS = 720;   // (the old fixed sampling: only the reference hullSidesSampled uses it)
+const HULL_COARSE = 16, HULL_FINE = (2 * Math.PI) / 2880, HULL_MIN = 1e-5, HULL_THIN = 0.05;
+// BY TOLERANCE (2026-12-02: two thirds of a small foot's build was spent here, the same precision at 15 px as at 400): an interval is
+// also kept whole when nothing can poke out of it by more than HULL_TOL design px (max d + M dt^2 / 8 <= HULL_TOL), and a change is
+// bisected only until the outline is within HULL_TOL; HULL_COARSE 16 (was 32). Checked on 6000 random hulls (half of them tiny, some
+// needle-thin): the true hull lies past the outline by at most 0.0056 px, as before. (Not done: bisecting a change's interval
+// before HULL_FINE: a third ellipse can top both ends' in between, 0.17 px off)
+const HULL_TOL = 0.01;
+// MEMO (2026-12-02: a frame asked for 124 hulls, 66 distinct): results kept per ordered list of ellipse OBJECTS (ids in a WeakMap):
+// a frame's images are new objects, so nothing stale is ever returned and old entries go with their ellipses. Callers only read
+// the result.
+const hullIds = new WeakMap();
+let hullIdNext = 0, hullMemo = new Map(), hullMemoSize = 0;
+export function hullSides(E) {
+  const n = E.length;
+  if (n < 2) return [];
+  let key = '';
+  for (const e of E) { let id = hullIds.get(e); if (id === undefined) hullIds.set(e, (id = hullIdNext++)); key += id + ','; }
+  const hit = hullMemo.get(key);
+  if (hit) return hit;
+  if (++hullMemoSize > 4096) { hullMemo = new Map(); hullMemoSize = 1; }   // (ids only grow: keep the map bounded)
+  const res = hullSidesAdaptive(E);
+  hullMemo.set(key, res);
+  return res;
+}
+function hullSidesAdaptive(E) {
+  const n = E.length;
+  const A = E.map((e) => Math.max(e.a, e.b)), Rho = E.map((e, i) => (A[i] * A[i]) / Math.max(Math.min(e.a, e.b), HULL_THIN));
+  // (the supports as quadratic forms: h_i(th) = cx c + cy s + sqrt(P c^2 + 2 Q c s + R s^2), c, s = cos, sin th: one cos / sin per
+  // angle for all of them, none per ellipse; the same values as ellipseSupport up to rounding)
+  const CX = new Array(n), CY = new Array(n), PP = new Array(n), QQ = new Array(n), RR = new Array(n);   // (plain arrays: a typed array per call cost more in Chrome)
+  for (let i = 0; i < n; i++) {
+    const e = E[i], ca = Math.cos(e.angle), sa = Math.sin(e.angle), a2 = e.a * e.a, b2 = e.b * e.b;
+    CX[i] = e.center.x; CY[i] = e.center.y; PP[i] = a2 * ca * ca + b2 * sa * sa; QQ[i] = (a2 - b2) * ca * sa; RR[i] = a2 * sa * sa + b2 * ca * ca;
+  }
+  const h = (i, c, s) => CX[i] * c + CY[i] * s + Math.sqrt(Math.max(0, PP[i] * c * c + 2 * QQ[i] * c * s + RR[i] * s * s));
+  const sup = (th) => { const v = new Array(n), c = Math.cos(th), s = Math.sin(th); for (let i = 0; i < n; i++) v[i] = h(i, c, s); return v; };
+  // (per pair: the bound on d' (centers' distance + both sizes) and the curvatures' sum, computed once)
+  const LIP = new Array(n * n), RHO2 = new Array(n * n);
+  for (let i = 0; i < n; i++) for (let k = 0; k < n; k++) {
+    LIP[i * n + k] = Math.hypot(CX[i] - CX[k], CY[i] - CY[k]) + A[i] + A[k]; RHO2[i * n + k] = Rho[i] + Rho[k];
+  }
+  const top = (v) => { let k = 0; for (let i = 1; i < n; i++) if (v[i] > v[k]) k = i; return k; };
+  const out = [];
+  const walk = (t0, t1, v0, v1) => {
+    const k0 = top(v0), k1 = top(v1), dt = t1 - t0;
+    if (k0 === k1) {
+      let safe = true;
+      for (let i = 0; i < n && safe; i++) if (i !== k0) {
+        const d0 = v0[i] - v0[k0], d1 = v1[i] - v1[k0];
+        const M = RHO2[i * n + k0] + Math.max(-d0, -d1) + LIP[i * n + k0] * dt;
+        if (Math.max(d0, d1) + (M * dt * dt) / 8 > HULL_TOL) safe = false;
+      }
+      if (safe || dt < HULL_MIN) return;
+    } else if (dt < HULL_FINE) {
+      let lo = t0, hi = t1;
+      // (until the angle's error moves the outline by under HULL_TOL: the supports' difference changes by at most lip per radian,
+      // the tangent points by at most rho per radian)
+      const rr = RHO2[k0 * n + k1] + LIP[k0 * n + k1];
+      for (let k = 0; k < 40 && (hi - lo) * rr > HULL_TOL; k++) { const m = (lo + hi) / 2, c = Math.cos(m), s = Math.sin(m); if (h(k0, c, s) >= h(k1, c, s)) lo = m; else hi = m; }
+      const t = (lo + hi) / 2;
+      out.push({ i: k0, j: k1, t, p: ellipsePoint(E[k0], t), q: ellipsePoint(E[k1], t) });
+      return;
+    }
+    const tm = (t0 + t1) / 2, vm = sup(tm);
+    walk(t0, tm, v0, vm); walk(tm, t1, vm, v1);
+  };
+  const step = (2 * Math.PI) / HULL_COARSE;
+  let v0 = sup(0);
+  for (let m = 1; m <= HULL_COARSE; m++) { const v1 = sup(m * step); walk((m - 1) * step, m * step, v0, v1); v0 = v1; }
+  return out;
+}
 // How much an outline side (a hullSides edge: the line p q, its outward screen normal at angle t) faces the camera-space direction
 // W: the cosine between W and the side's surface normal, the normal of the plane through the eye holding that line (the plane
 // tangent to the solid along it), turned outward. Needs `outlineProj` (the frame's persp: { s, cx, cy }).
@@ -137,7 +215,8 @@ function outlineFacing({ p, q, t }, W) {
   if (N.x * (dn.x - d0.x) + N.y * (dn.y - d0.y) + N.z * (dn.z - d0.z) < 0) N = { x: -N.x, y: -N.y, z: -N.z };
   return (N.x * W.x + N.y * W.y + N.z * W.z) / (Math.hypot(N.x, N.y, N.z) * Math.hypot(W.x, W.y, W.z) || 1);
 }
-function hullSides(E) {
+// The REFERENCE: the old fixed sampling (HULL_STEPS), for tools that check the adaptive hullSides against it.
+export function hullSidesSampled(E) {
   if (E.length < 2) return [];
   const top = (th) => { let best = -Infinity, k = -1; E.forEach((e, i) => { const h = ellipseSupport(e, th); if (h > best) { best = h; k = i; } }); return k; };
   const out = [], step = (2 * Math.PI) / HULL_STEPS;
@@ -154,24 +233,81 @@ function hullSides(E) {
   }
   return out;
 }
+// TEXTURE LINES (the model scene's skin textures, e.g. the nails' free edges): bands of REAL width (world units, so they shrink with
+// distance), shown only close enough: a line whose full width on screen is under TEXTURE_SHOW_PX canvas px is not drawn; from there
+// to TEXTURE_FULL_PX its width grows from 0 to full (smoothstep), so it appears and disappears without popping.
+const TEXTURE_SHOW_PX = 0.6, TEXTURE_FULL_PX = 1.5;
+function textureGrowth(px) {
+  const u = Math.max(0, Math.min(1, (px - TEXTURE_SHOW_PX) / (TEXTURE_FULL_PX - TEXTURE_SHOW_PX)));
+  return u * u * (3 - 2 * u);
+}
+// A band along a polyline, its width per point (design units): its two offset sides as one closed loop with ROUND ends (half
+// circles of the end's half width; a cut end is kept half a width inside the part's outline, so its cap ends on it)
+export function bandLoop(pts, widths) {
+  const L = [], Rt = [], N = [];
+  for (let k = 0; k < pts.length; k++) {
+    const a = pts[Math.max(0, k - 1)], b = pts[Math.min(pts.length - 1, k + 1)], dx = b.x - a.x, dy = b.y - a.y, l = Math.hypot(dx, dy) || 1;
+    const nx = -dy / l, ny = dx / l, h = widths[k] / 2;
+    N.push({ nx, ny, dx: dx / l, dy: dy / l });
+    L.push({ x: pts[k].x + nx * h, y: pts[k].y + ny * h }); Rt.push({ x: pts[k].x - nx * h, y: pts[k].y - ny * h });
+  }
+  const cap = (k, sg) => {   // (from one side to the other round the end: sg 1 the end (ahead), -1 the start (behind))
+    const p = pts[k], { nx, ny, dx, dy } = N[k], h = widths[k] / 2, out = [];
+    for (let i = 1; i < 12; i++) { const a = (i / 12) * Math.PI, c = Math.cos(a) * sg, s = Math.sin(a) * sg; out.push({ x: p.x + h * (nx * c + dx * s), y: p.y + h * (ny * c + dy * s) }); }
+    return out;
+  };
+  return [...L, ...cap(pts.length - 1, 1), ...Rt.reverse(), ...cap(0, -1)];
+}
+// A BENT side (rig.js `bend`): the straight joining line E of ellipses A and B (normal angle E.t, outward) curved inward. Each end
+// moved round its own ellipse by `bend` degrees, A's normal turned toward B's side, B's toward A's, so the two tangents there lean
+// in and meet at X on the inner side of the line; the curve is the rational quadratic Bezier (end A, X, end B) with weight `round`,
+// an exact ellipse arc tangent to both ellipses and inside their triangle. When the tangents don't meet ahead of both ends: the
+// straight line. Sampled (32 steps), from A to B.
+function bentSide(A, B, E, bend, round = 0.7) {
+  // (u: along the straight line, A's end to B's (not center to center: with very different radii that leans off the line and
+  // the turned tangents could miss each other))
+  const P0 = E.i === 0 ? E.p : E.q, Q0 = E.i === 0 ? E.q : E.p;
+  const n = { x: Math.cos(E.t), y: Math.sin(E.t) }, ux = Q0.x - P0.x, uy = Q0.y - P0.y;
+  // (a SHORT line, the circles nearly touching on screen: the turn is cut so neither end moves round its circle by more than a
+  // quarter of the line's length (else the turned tangents miss each other); continuous, so the bend fades instead of popping)
+  const L = Math.hypot(ux, uy), rr = Math.max(Math.hypot(P0.x - A.center.x, P0.y - A.center.y), Math.hypot(Q0.x - B.center.x, Q0.y - B.center.y), 1e-9);
+  const e = Math.min((bend * Math.PI) / 180, Math.asin(Math.min(1, (0.25 * L) / rr)));
+  const sg = -n.y * ux + n.x * uy >= 0 ? 1 : -1, tA = E.t + sg * e, tB = E.t - sg * e;
+  const PA = ellipsePoint(A, tA), PB = ellipsePoint(B, tB);
+  const tan = (t, sgn) => { let d = { x: -Math.sin(t), y: Math.cos(t) }; if ((d.x * ux + d.y * uy) * sgn < 0) d = { x: -d.x, y: -d.y }; return d; };
+  const dA = tan(tA, 1), dB = tan(tB, -1), den = dA.x * dB.y - dA.y * dB.x;
+  const wx = PB.x - PA.x, wy = PB.y - PA.y, s = (wx * dB.y - wy * dB.x) / den, r = (wx * dA.y - wy * dA.x) / den;
+  const straight = [P0, Q0];
+  if (!(Math.abs(den) > 1e-12) || !(s > 0) || !(r > 0)) return straight;
+  const X = { x: PA.x + s * dA.x, y: PA.y + s * dA.y }, pts = [];
+  for (let k = 0; k <= 32; k++) {
+    const t = k / 32, a = (1 - t) * (1 - t), b = 2 * round * t * (1 - t), c = t * t, d = a + b + c;
+    pts.push({ x: (a * PA.x + b * X.x + c * PB.x) / d, y: (a * PA.y + b * X.y + c * PB.y) / d });
+  }
+  return pts;
+}
 // The INNER common tangents of two screen ellipses (the two lines crossing between them): [{ p, q }], p on A, q on B; none when
 // they overlap. A line with normal angle t has A on its side up to it (support h_A(t)) and B beyond it (B's support toward -n is
-// -c): h_A(t) + h_B(t + PI) = 0, sampled round the circle (HULL_STEPS) and each sign change bisected.
+// -c): h_A(t) + h_B(t + PI) = 0, found adaptively (below) and each sign change bisected.
 // The closed outline of the hull of some screen ellipses as points: each hull edge (hullSides) and, between two edges, the arc
-// of the ellipse they share (ARC_STEPS per radian, at least 2); one ellipse alone: its whole outline. Normal angles increase along
+// of the ellipse they share (sampled within ARC_TOL of the true arc, at least 2 steps); one ellipse alone: its whole outline. Normal angles increase along
 // it (clockwise on screen).
-const ARC_STEPS = 12, ENV_EPS = 0.75;
+const ARC_TOL = 0.2, ARC_STEPS_MAX = 64, ENV_EPS = 0.75;   // (ARC_TOL: design px; 0.1 until 2026-12-02: every fill costs by the path's points)
 // `pts.edge`: the indices k whose segment to k + 1 is a hull EDGE (a straight common tangent), the others are arcs.
 function hullLoop(E) {
   const H = hullSides(E), pts = [];
   pts.edge = new Set();
-  if (!H.length) { for (let k = 0; k < 48; k++) pts.push(ellipsePoint(E[0], (k / 48) * 2 * Math.PI)); return pts; }
+  // (BY TOLERANCE, 2026-12-02: was 12 points per radian whatever the size; the skin's path, about 3900 points, cost most of its
+  // fill: an arc step of normal angle d on an ellipse is off its chord by at most rho d^2 / 8, rho <= a^2 / b, so d is kept under
+  // sqrt(8 ARC_TOL / rho))
+  const per = (e) => { const a = Math.max(e.a, e.b), b = Math.max(Math.min(e.a, e.b), 1e-6); return Math.min(ARC_STEPS_MAX, 1 / Math.sqrt((8 * ARC_TOL * b) / (a * a))); };
+  if (!H.length) { const m = Math.max(8, Math.ceil(2 * Math.PI * per(E[0]))); for (let k = 0; k < m; k++) pts.push(ellipsePoint(E[0], (k / m) * 2 * Math.PI)); return pts; }
   for (let k = 0; k < H.length; k++) {
     const e = H[k], f = H[(k + 1) % H.length], d = ((((f.t - e.t) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)) || 2 * Math.PI;
     pts.edge.add(pts.length);
     (pts.pair = pts.pair || {})[pts.length] = [e.i, e.j];   // (the edge's two ellipses, as indices into E)
     pts.push(e.p, e.q);
-    const m = Math.max(2, Math.ceil(d * ARC_STEPS));
+    const m = Math.max(2, Math.ceil(d * per(E[e.j])));
     for (let s = 1; s < m; s++) pts.push(ellipsePoint(E[e.j], e.t + (d * s) / m));
   }
   return pts;
@@ -208,22 +344,77 @@ function insideConvex(L, q, eps) {
 }
 // The key of a picked `away` side: its pair and its away vector (rig.js resolves the same joints to the same vector).
 const sideKey = (a, b, w) => `${a}|${b}|${w.x.toFixed(4)},${w.y.toFixed(4)},${w.z.toFixed(4)}`;
-function innerTangents(A, B) {
-  const f = (t) => ellipseSupport(A, t) + ellipseSupport(B, t + Math.PI), out = [], step = (2 * Math.PI) / HULL_STEPS;
-  let t0 = 0, f0 = f(0);
-  for (let n = 1; n <= HULL_STEPS; n++) {
-    const t1 = n * step, f1 = f(t1);
-    if ((f0 < 0) !== (f1 < 0)) {
+export function innerTangents(A, B) {
+  // (ADAPTIVE, as hullSides: f = h_A(t) + h_B(t + PI) has f'' = rho_A + rho_B - f and |f'| <= |c_A - c_B| + a_A + a_B, so an
+  // interval whose ends have the same sign holds no root when min |f| > M dt^2 / 8; else halved, down to HULL_FINE, then bisected)
+  const f = (t) => ellipseSupport(A, t) + ellipseSupport(B, t + Math.PI), out = [];
+  const aA = Math.max(A.a, A.b), aB = Math.max(B.a, B.b);
+  const rho = (aA * aA) / Math.max(Math.min(A.a, A.b), HULL_THIN) + (aB * aB) / Math.max(Math.min(B.a, B.b), HULL_THIN);
+  const lip = Math.hypot(A.center.x - B.center.x, A.center.y - B.center.y) + aA + aB;
+  const walk = (t0, t1, f0, f1) => {
+    const dt = t1 - t0;
+    if ((f0 < 0) === (f1 < 0)) {
+      const m = Math.min(Math.abs(f0), Math.abs(f1)), M = rho + Math.max(Math.abs(f0), Math.abs(f1)) + lip * dt;
+      if (m > (M * dt * dt) / 8 || dt < HULL_MIN) return;
+    } else if (dt < HULL_FINE) {
       let lo = t0, hi = t1, flo = f0;
       for (let k = 0; k < 40; k++) { const m = (lo + hi) / 2, fm = f(m); if ((fm < 0) === (flo < 0)) { lo = m; flo = fm; } else hi = m; }
       const t = (lo + hi) / 2;
       out.push({ p: ellipsePoint(A, t), q: ellipsePoint(B, t + Math.PI) });
+      return;
     }
-    t0 = t1; f0 = f1;
-  }
+    const tm = (t0 + t1) / 2, fm = f(tm);
+    walk(t0, tm, f0, fm); walk(tm, t1, fm, f1);
+  };
+  const step = (2 * Math.PI) / HULL_COARSE;
+  let f0 = f(0);
+  for (let n = 1; n <= HULL_COARSE; n++) { const f1 = f(n * step); walk((n - 1) * step, n * step, f0, f1); f0 = f1; }
   return out;
 }
-export function buildModelScene({ height = 300, pose = {} } = {}) {   // (pose: rig.js placeRig's)
+// MODEL SCENE REUSE (buildIllusionFrame, `r.kept`): the tolerance (canvas px) and counts (tools: built / kept rigs since start).
+const MODEL_REUSE_PX = 0.25;
+export const modelReuse = { on: true, built: 0, kept: 0 };
+// The 2D affine map (least squares over the images' centers) from a kept rig's images to this frame's ({ a, b, c, d, e, f, flip }:
+// x' = a x + c y + e, y' = b x + d y + f), or null when the images are not the same set or one mapped image is off this frame's by
+// more than tol (design px) somewhere: supports compared at 8 angles (h = n . c + sqrt(n^T S n), the mapped S = A S A^T).
+const REUSE_ANGLES = Array.from({ length: 8 }, (_, k) => [Math.cos((k * Math.PI) / 4), Math.sin((k * Math.PI) / 4)]);
+function keptMap(K, ims, ringIms, tol) {
+  const pairs = [];
+  for (const [old, now] of [[K.ims, ims], [K.rings, ringIms]]) {
+    let n = 0;
+    for (const k in now) { const o = old[k]; if (!o) return null; pairs.push([o, now[k]]); n++; }
+    for (const k in old) if (!(k in now)) return null;
+  }
+  const n = pairs.length;
+  if (n < 3) return null;
+  // (normal equations, centered: the map's linear part from the centered points, then the shift)
+  let mx = 0, my = 0, ux = 0, uy = 0;
+  for (const [o, e] of pairs) { mx += o.cx; my += o.cy; ux += e.center.x; uy += e.center.y; }
+  mx /= n; my /= n; ux /= n; uy /= n;
+  let sxx = 0, sxy = 0, syy = 0, tx = 0, ty = 0, vx = 0, vy = 0;
+  for (const [o, e] of pairs) {
+    const x = o.cx - mx, y = o.cy - my, X = e.center.x - ux, Y = e.center.y - uy;
+    sxx += x * x; sxy += x * y; syy += y * y; tx += x * X; ty += y * X; vx += x * Y; vy += y * Y;
+  }
+  const det = sxx * syy - sxy * sxy;
+  if (!(Math.abs(det) > 1e-12 * (sxx + syy) * (sxx + syy))) return null;
+  const a = (tx * syy - ty * sxy) / det, c = (ty * sxx - tx * sxy) / det, b = (vx * syy - vy * sxy) / det, d = (vy * sxx - vx * sxy) / det;
+  const M = { a, b, c, d, e: ux - a * mx - c * my, f: uy - b * mx - d * my, flip: a * d - b * c < 0 };
+  const form = (e) => { const ca = Math.cos(e.angle), sa = Math.sin(e.angle), a2 = e.a * e.a, b2 = e.b * e.b; return [a2 * ca * ca + b2 * sa * sa, (a2 - b2) * ca * sa, a2 * sa * sa + b2 * ca * ca]; };
+  for (const [o, e] of pairs) {
+    const [P, Q, R] = form(o), [P1, Q1, R1] = form(e);
+    // (A S A^T, A = [[a, c], [b, d]])
+    const sP = a * a * P + 2 * a * c * Q + c * c * R, sQ = a * b * P + (a * d + b * c) * Q + c * d * R, sR = b * b * P + 2 * b * d * Q + d * d * R;
+    const ox = M.a * o.cx + M.c * o.cy + M.e, oy = M.b * o.cx + M.d * o.cy + M.f;
+    for (const [nx, ny] of REUSE_ANGLES) {
+      const h0 = nx * ox + ny * oy + Math.sqrt(Math.max(0, sP * nx * nx + 2 * sQ * nx * ny + sR * ny * ny));
+      const h1 = nx * e.center.x + ny * e.center.y + Math.sqrt(Math.max(0, P1 * nx * nx + 2 * Q1 * nx * ny + R1 * ny * ny));
+      if (Math.abs(h1 - h0) > tol) return null;
+    }
+  }
+  return M;
+}
+export function buildModelScene({ height = 300, pose = {}, crowd = 1, spacing = 70 } = {}) {   // (pose: rig.js placeRig's; crowd: n x n rigs, `spacing` apart (tools))
   objects.length = 0;
   skipped = 0;
   terrain = null;
@@ -231,7 +422,11 @@ export function buildModelScene({ height = 300, pose = {} } = {}) {   // (pose: 
   sky.on = false;
   lamps.length = 0;
   rigs.length = 0;
-  rigs.push(placeRig({ height, x: 0, y: 0, z: 0, yaw: 0, pose }));
+  precomputeRig();   // (once: the hull members that never reach the outline; the loading screen runs it first)
+  for (let i = 0; i < crowd; i++) for (let j = 0; j < crowd; j++) {
+    const x = (i - (crowd - 1) / 2) * spacing, z = (j - (crowd - 1) / 2) * spacing;
+    rigs.push(placeRig({ height, x, y: 0, z, yaw: crowd > 1 ? (i * 7 + j * 3) * 0.7 : 0, pose }));
+  }
   tree = null;
 }
 
@@ -1500,34 +1695,238 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
   // edges of its outline, the hull of its parts' images: hullSides)
   outlineProj = projector.persp;
   for (const r of rigs) {
-    const ims = {}, sides = [], picked = new Map();   // (picked: each `away` side drawn, by sideKey, for the outlines)
+    // (OFF SCREEN: a rig whose balls' and rings' bounding sphere lies outside the view or behind the eye is not built; with Debug
+    // on it always is: the red skeleton reaches far past the skin)
+    if (!debug.on) {
+      const P = [...(r.balls || []), ...(r.rings || [])];
+      if (P.length) {
+        let cx = 0, cy = 0, cz = 0;
+        for (const b of P) { cx += b.center.x; cy += b.center.y; cz += b.center.z; }
+        const C = { x: cx / P.length, y: cy / P.length, z: cz / P.length };
+        let R = 0;
+        for (const b of P) R = Math.max(R, Math.hypot(b.center.x - C.x, b.center.y - C.y, b.center.z - C.z) + b.radius);
+        R *= 1.05;
+        const q = projector.toCamera(C);
+        if (q.z + R <= NEAR || frustum.outside(q, R)) continue;
+      }
+    }
+    // (DETAIL by the foot's length on screen, rig.js SKIN_DETAIL: detailOf 1 the full skin, 0 < d < 1 the full skin morphing into
+    // the simple one (SKIN_GROW's pieces, the lumps' bends turned by bend x d), lodOf (d = 0) the simple skin (SKIN_LOD's hulls and
+    // the lumps' straight regions) instead of the pieces; always the full skin with Debug on)
+    const lodOf = {}, detailOf = {}, footPx = {}, minOf = {};
+    for (const sd of ['L', 'R']) {
+      const A = r.joints['ankle' + sd], S = r.skinLod;
+      let d = 1;
+      footPx[sd] = S && A && depthOf(A) > NEAR ? S.length * (r.height || 1) * projectPoint(A).scale * fit : Infinity;
+      if (!debug.on && S && A && depthOf(A) > NEAR) {
+        const u = Math.max(0, Math.min(1, (footPx[sd] - S.simple) / (S.full - S.simple)));
+        d = u * u * (3 - 2 * u);
+      }
+      detailOf[sd] = d; lodOf[sd] = d <= 0;
+      // (MINIMAL, rig.js SKIN_MINIMAL: m 0 the simple skin, 0 < m < 1 morphing into the minimal one, 1 the minimal one)
+      let m = 0;
+      const Mn = r.minimal;
+      if (!debug.on && d <= 0 && Mn && Mn.fore[sd] && footPx[sd] < Infinity) {
+        const u = Math.max(0, Math.min(1, (footPx[sd] - Mn.minimal) / (Mn.morph - Mn.minimal)));
+        m = 1 - u * u * (3 - 2 * u);
+      }
+      minOf[sd] = m;
+    }
+    const ims = {}, sides = [], picked = new Map(), bends = [], bentOf = new Map();   // (picked: each `away` side drawn, by sideKey, for the outlines)
     const X = { x: 1, y: 0, z: 0 }, Y = { x: 0, y: 1, z: 0 }, Z = { x: 0, y: 0, z: 1 };
+    // (the balls projected: a simple foot only those it uses (rig.js lodBalls), a minimal one only the ankle, the heel and the
+    // exempt hulls' (rig.js minimal.balls), plus its FORE ellipsoid)
+    const considered = (b) => { const sd = b.name.slice(-1); return minOf[sd] >= 1 ? r.minimal.balls[sd].has(b.name) : !(lodOf[sd] && r.lodBalls && !r.lodBalls.has(b.name)); };
+    if (r.ballByOf !== r.balls) { r.ballByOf = r.balls; r.ballBy = {}; for (const b of r.balls || []) r.ballBy[b.name] = b; }
+    const imgOf = (c, axes) => { const e = ellipsoidImage(projector, c, axes); return e ? { center: { x: e.x, y: e.y }, a: e.a, b: e.b, angle: e.angle } : null; };
     for (const b of r.balls || []) {
+      if (!considered(b)) continue;
       if (depthOf(b.center) - b.radius <= NEAR) continue;
-      const e = ellipsoidImage(projector, b.center, [[X, b.radius], [Y, b.radius], [Z, b.radius]]);
-      if (e) ims[b.name] = { center: { x: e.x, y: e.y }, a: e.a, b: e.b, angle: e.angle };
+      const sd = b.name.slice(-1), m = minOf[sd], tn = m > 0 && r.minimal.to[sd][b.name];
+      if (tn) {   // (MORPHING to the minimal skin: slid to its target and turned into it, center and semi-axes blended)
+        const T = tn.startsWith('fore') ? r.minimal.fore[sd] : r.ballBy[tn];
+        if (!T) continue;
+        const c = { x: b.center.x + (T.center.x - b.center.x) * m, y: b.center.y + (T.center.y - b.center.y) * m, z: b.center.z + (T.center.z - b.center.z) * m };
+        const axes = T.axes ? T.axes.map(([u, a]) => [u, b.radius + (a - b.radius) * m]) : [[X, b.radius + (T.radius - b.radius) * m], [Y, b.radius + (T.radius - b.radius) * m], [Z, b.radius + (T.radius - b.radius) * m]];
+        if (depthOf(c) - Math.max(...axes.map((q) => q[1])) <= NEAR) continue;
+        const e = imgOf(c, axes);
+        if (e) ims[b.name] = e;
+        continue;
+      }
+      const e = imgOf(b.center, [[X, b.radius], [Y, b.radius], [Z, b.radius]]);
+      if (e) ims[b.name] = e;
+    }
+    for (const sd of ['L', 'R']) if (minOf[sd] >= 1) {
+      const T = r.minimal.fore[sd];
+      if (depthOf(T.center) - Math.max(...T.axes.map((q) => q[1])) > NEAR) { const e = imgOf(T.center, T.axes); if (e) ims[T.name] = e; }
     }
     const ringIms = {};
+    // (`need(kind, names)`: build this skin piece? Not on a small foot (its LOD hulls instead). A precomputed table of the pieces
+    // that can reach the outline per view direction and pose was tried (2026-12-02) and removed: about 28 of 36 pieces per foot
+    // touch the outline from any one direction, and a safe lookup (neighboring directions and poses merged) kept 63 of 66 loops:
+    // no measurable gain for 144 KB and a 16-minute rebuild after every rig change)
+    const need = (kind, names) => (kind === 'bend' ? !(minOf[names[0].slice(-1)] >= 1) : !lodOf[names[0].slice(-1)]);   // (a minimal foot: not even the lumps' regions)   // (the lumps' regions: kept, straight, in the simple skin)
     for (const g of r.rings || []) if (depthOf(g.center) - g.radius > NEAR) ringIms[g.name] = projectedCircleEllipse(g.center, g.radius, g, projectPoint);
+    // CLIPPED AT THE EYE (as the red bones): a ball or ring crossing the eye's plane has no ellipse image, so it was dropped with
+    // every line it carries (the shin's blue sides vanished looking down at the foot from below the knee). Now:
+    // - its purple circle: the part in front of the eye of the 3D circle that projects to its outline (a ring: itself; a ball: the
+    //   circle where the cone of rays from the eye touches it), sampled, cut at the plane (`curves`, polylines);
+    // - a line joining it to a partner in front: drawn with a STAND-IN ball on the segment between the two, the radius
+    //   interpolated (on the same tangent cone, so the joining lines are the same lines), placed where it is just in front of
+    //   the eye (`imOf`); the stand-in itself is not drawn.
+    const ballOf = {}, ringOf = {}, curves = [];
+    for (const b of r.balls || []) ballOf[b.name] = b;
+    for (const g of r.rings || []) ringOf[g.name] = g;
+    const circleRuns = (c, R, u, v) => {
+      const N = 128, P = [];
+      for (let k = 0; k <= N; k++) {
+        const t = (k / N) * 2 * Math.PI, a = Math.cos(t) * R, b = Math.sin(t) * R;
+        const q = { x: c.x + u.x * a + v.x * b, y: c.y + u.y * a + v.y * b, z: c.z + u.z * a + v.z * b };
+        P.push({ q, z: depthOf(q) });
+      }
+      let cur = null;
+      for (let k = 0; k <= N; k++) {
+        const { q, z } = P[k];
+        if (k > 0 && (z > NEAR) !== (P[k - 1].z > NEAR)) {   // (crossing the plane: depth is linear along the chord)
+          const p0 = P[k - 1].q, f = (NEAR - P[k - 1].z) / (z - P[k - 1].z);
+          const m = projectPoint({ x: p0.x + (q.x - p0.x) * f, y: p0.y + (q.y - p0.y) * f, z: p0.z + (q.z - p0.z) * f });
+          if (cur) { cur.push(m); if (cur.length > 1) curves.push(cur); cur = null; } else cur = [m];
+        }
+        if (z > NEAR) (cur = cur || []).push(projectPoint(q));
+      }
+      if (cur && cur.length > 1) curves.push(cur);
+    };
+    if (debug.on) for (const g of r.rings || []) if (!ringIms[g.name] && depthOf(g.center) + g.radius > NEAR) circleRuns(g.center, g.radius, g.u, g.v);
+    if (debug.on) for (const b of r.balls || []) if (!ims[b.name] && depthOf(b.center) + b.radius > NEAR) {
+      const ex = camPos.x - b.center.x, ey = camPos.y - b.center.y, ez = camPos.z - b.center.z, d = Math.hypot(ex, ey, ez);
+      if (d <= b.radius * 1.000001) continue;   // (the eye inside the ball)
+      const n = { x: ex / d, y: ey / d, z: ez / d }, k = (b.radius * b.radius) / d;
+      const a0 = Math.abs(n.x) < 0.9 ? { x: 1, y: 0, z: 0 } : { x: 0, y: 1, z: 0 };
+      let u = { x: a0.y * n.z - a0.z * n.y, y: a0.z * n.x - a0.x * n.z, z: a0.x * n.y - a0.y * n.x };
+      const ul = Math.hypot(u.x, u.y, u.z); u = { x: u.x / ul, y: u.y / ul, z: u.z / ul };
+      const v = { x: n.y * u.z - n.z * u.y, y: n.z * u.x - n.x * u.z, z: n.x * u.y - n.y * u.x };
+      circleRuns({ x: b.center.x + n.x * k, y: b.center.y + n.y * k, z: b.center.z + n.z * k }, Math.sqrt(b.radius * b.radius - k * k), u, v);
+    }
+    const imOf = (n, m) => {   // (n's image, or its stand-in toward m when n crosses the eye's plane and m is in front)
+      const own = ims[n] || ringIms[n];
+      if (own || m == null) return own;
+      const A = ballOf[n], B = ballOf[m] || ringOf[m];
+      if (!A || !B) return null;
+      const lim = 2 * NEAR, fa = depthOf(A.center) - A.radius, fb = depthOf(B.center) - B.radius;
+      if (fb <= lim || fa >= lim) return null;
+      const t = (lim - fa) / (fb - fa), c = { x: A.center.x + (B.center.x - A.center.x) * t, y: A.center.y + (B.center.y - A.center.y) * t, z: A.center.z + (B.center.z - A.center.z) * t };
+      const R = A.radius + (B.radius - A.radius) * t;
+      const e = ellipsoidImage(projector, c, [[X, R], [Y, R], [Z, R]]);
+      return e ? { center: { x: e.x, y: e.y }, a: e.a, b: e.b, angle: e.angle } : null;
+    };
+    const groupIms = (g) => { const m = g.find((n) => ims[n] || ringIms[n]); return g.map((n) => imOf(n, m)); };   // (a hull's parts, stand-ins toward one in front)
+    // SHADING (rig.js SHADING): the whole color by how lit the object looks from the eye, and the dark / light fades' sizes and
+    // screen direction; `exempt`: hulls added to the outline the fades are measured against (the leg border's edge; given when
+    // reused). Always computed fresh: it is cheap, so a kept skin still changes tone smoothly with the angle.
+    // (the CENTER: the skin's own balls' mean, not the whole rig's joints: that sat near the hips, and close to the feet it fell
+    // behind the eye, which switched the shading off altogether, the whole color and the night's dark included (2026-12-02). The
+    // light level needs no projection; the fades take their screen direction and size at the center, or, when it is behind the
+    // eye, at the skin ball farthest in front; none in front: the level alone)
+    const skinNames = r.skinNames || (r.skinNames = [...new Set((r.skin || []).flatMap((g) => (Array.isArray(g) ? g : [])))]);
+    const shadingNow = (exempt) => {
+      if (!(r.shading && light.on && light.dir)) return null;
+      const L = light.dir;
+      const cs = skinNames.map((n) => ballOf[n] && ballOf[n].center).filter(Boolean);
+      const js = cs.length ? cs : Object.values(r.joints);
+      const Ctr = js.reduce((a, p) => ({ x: a.x + p.x / js.length, y: a.y + p.y / js.length, z: a.z + p.z / js.length }), { x: 0, y: 0, z: 0 });
+      const vx = camPos.x - Ctr.x, vy = camPos.y - Ctr.y, vz = camPos.z - Ctr.z, vl = Math.hypot(vx, vy, vz) || 1;
+      const c = (vx * L.x + vy * L.y + vz * L.z) / vl, sn = Math.sqrt(Math.max(0, 1 - c * c)), level = (1 + c) / 2;
+      let At = depthOf(Ctr) > NEAR ? Ctr : null;
+      if (!At) for (const p of js) if (depthOf(p) > NEAR && (!At || depthOf(p) > depthOf(At))) At = p;
+      const sh = { level, dir: { x: 0, y: 0 }, sin: sn, dark: 0, light: 0, exempt: [] };
+      if (At) {
+        const P0 = projectPoint(At), P1 = projectPoint({ x: At.x + L.x, y: At.y + L.y, z: At.z + L.z });
+        const dl = Math.hypot(P1.x - P0.x, P1.y - P0.y);
+        sh.dir = dl > 1e-9 ? { x: (P1.x - P0.x) / dl, y: (P1.y - P0.y) / dl } : { x: 0, y: 0 };
+        sh.dark = r.shading.dark * (1 - c) / 2 * P0.scale; sh.light = r.shading.light * sn * P0.scale;
+        if (exempt) Object.defineProperty(sh, 'exempt', { get: exempt });   // (a reused skin's: mapped only when read, Canvas 2D)
+        else for (const g of r.shading.exempt) { const es = groupIms(g); if (es.every((e) => e)) sh.exempt.push(hullLoop(es)); }
+      }
+      return sh;
+    };
+    // (its DEPTH in the draw order, as any shape's: the skin's balls' mean depth; the GPU backends place the skin by it)
+    const depthNow = () => {
+      let s = 0, n = 0;
+      for (const nm of skinNames) { const B = ballOf[nm]; if (B) { s += depthOf(B.center); n++; } }
+      return n ? s / n : 0;
+    };
+    // REUSE (2026-12-02, Debug off): the skin built for an earlier frame (`r.kept`: its loops, texture bands and exempt hulls, and
+    // the images they were built from) is drawn again under the 2D affine map that best carries the kept images' centers to this
+    // frame's (least squares), while every image (balls and rings) mapped that way stays within MODEL_REUSE_PX of this frame's
+    // (their supports compared at 8 angles: the hulls, bent sides and crossings are built from the images alone), the detail has
+    // not moved the morph by more than that, and, with texture lines, the view has not turned them more than that round the toes
+    // (their visible ends are cut by the toes' silhouettes in 3D). Else rebuilt, and kept as the new reference. The tone and the
+    // fades' size and direction are computed fresh every frame (cheap).
+    if (!debug.on && modelReuse.on && r.kept && r.kept.ok) {
+      const M = keptMap(r.kept, ims, ringIms, MODEL_REUSE_PX / fit);
+      let ok = !!M && r.kept.shaded === !!(r.shading && light.on && light.dir);
+      for (const sd of ['L', 'R']) if (ok) {
+        const d0 = r.kept.detail[sd], d1 = detailOf[sd];
+        if ((d0 <= 0) !== (d1 <= 0) || Math.abs(d1 - d0) * Math.min(footPx[sd], 1e4) > MODEL_REUSE_PX) ok = false;
+        const m0 = r.kept.minimal[sd], m1 = minOf[sd];   // (the minimal morph: the same, the forefoot balls slide by up to the foot's length)
+        if ((m0 >= 1) !== (m1 >= 1) || Math.abs(m1 - m0) * Math.min(footPx[sd], 1e4) > MODEL_REUSE_PX) ok = false;
+      }
+      if (ok && r.kept.turn > 0) {
+        const V0 = r.kept.view, vx = camPos.x - V0.c.x, vy = camPos.y - V0.c.y, vz = camPos.z - V0.c.z, vl = Math.hypot(vx, vy, vz) || 1;
+        const ang = Math.acos(Math.max(-1, Math.min(1, (vx * V0.x + vy * V0.y + vz * V0.z) / vl)));
+        if (ang * r.kept.turn * fit > MODEL_REUSE_PX) ok = false;
+      }
+      if (ok) {
+        const K = r.kept, mapL = (L) => { const o = L.map((q) => ({ x: M.a * q.x + M.c * q.y + M.e, y: M.b * q.x + M.d * q.y + M.f })); if (M.flip) o.reverse(); o.tag = L.tag; return o; };
+        const sw = Math.sqrt(Math.abs(M.a * M.d - M.b * M.c));
+        modelReuse.kept++;
+        // (the loops, bands and exempt hulls are mapped only when read (Canvas 2D, tools): the GPU plan maps the kept skin's cached
+        // triangles instead (`reuse`, plan.js), with no points made)
+        const once = (f) => { let v; return () => v || (v = f()); };
+        const rec = { depth: depthNow(), reuse: { K, M }, nails: [], J: {}, bones: r.bones, lines: [], rings: [], curves: [], sides: [], webbing: [], arcs: [], runs: [], webs: [],
+          shading: shadingNow(once(() => K.exempt.map(mapL))) };
+        const skinL = once(() => K.skin.map(mapL));
+        const texL = once(() => K.textures.map((t) => ({ pts: t.pts.map((q) => ({ x: M.a * q.x + M.c * q.y + M.e, y: M.b * q.x + M.d * q.y + M.f })), widths: t.widths.map((w) => w * sw), color: t.color })));
+        Object.defineProperty(rec, 'skin', { get: skinL, enumerable: true });
+        Object.defineProperty(rec, 'textures', { get: texL, enumerable: true });
+        skeletons.push(rec);
+        continue;
+      }
+    }
+    modelReuse.built++;
     for (const S of r.solids || []) {
       if (S.sides) {   // (its named pairs: the side of their own outline facing `away`)
-        for (const { a, b, away, cross, both } of S.sides) {
-          const A = ims[a], B = ims[b];
+        for (const { a, b, away, cross, both, bend, round, outside } of S.sides) {
+          if (!debug.on && (!bend || !need('bend', [a, b]))) continue;   // (DEBUG ONLY: the blue lines; a BENT side shapes the skin: built while its region is needed)
+          const A = imOf(a, b), B = imOf(b, a);
           if (!A || !B) continue;
           if (cross) { for (const E of innerTangents(A, B)) sides.push([E.p, E.q, S.name, a, b]); continue; }
           if (both) { for (const E of hullSides([A, B])) sides.push([E.p, E.q, S.name, a, b]); continue; }
+          let best = null;
+          if (outside) {   // (the side with `outside`'s center deepest inside it: n . (C - p) the least)
+            // (its image's center; without one (crossing the eye's plane) its own 3D center projected, a ball's, a ring's or a joint)
+            const C = ims[outside] || ringIms[outside], P3 = (ballOf[outside] && ballOf[outside].center) || (ringOf[outside] && ringOf[outside].center) || r.joints[outside];
+            const cc = C ? C.center : P3 && depthOf(P3) > NEAR ? projectPoint(P3) : null;
+            if (!cc) continue;
+            let bs = Infinity;
+            for (const E of hullSides([A, B])) { const v = Math.cos(E.t) * (cc.x - E.p.x) + Math.sin(E.t) * (cc.y - E.p.y); if (v < bs) { bs = v; best = E; } }
+          } else {
           const W0 = projector.toCamera(r.joints[a]), W1 = projector.toCamera({ x: r.joints[a].x + away.x, y: r.joints[a].y + away.y, z: r.joints[a].z + away.z });
           const W = { x: W1.x - W0.x, y: W1.y - W0.y, z: W1.z - W0.z };
-          let best = null, bs = -Infinity;
+          let bs = -Infinity;
           for (const E of hullSides([A, B])) {   // (none: one circle covers the other)
             const sc = outlineFacing(E, W);
             if (sc > bs) { bs = sc; best = E; }
           }
-          if (best) { sides.push([best.p, best.q, S.name, a, b]); picked.set(sideKey(a, b, away), best); }
+          }
+          if (best && bend) {   // (BENT inward: rig.js LUMP_BEND; drawn as a curve in `bends`, its points kept for the skin)
+            const pts = bentSide(A, B, best, bend * detailOf[a.slice(-1)], round);   // (straightening as the detail goes)
+            pts.tag = a + '|' + b; bends.push(pts); bentOf.set(a + '|' + b, pts);   // (tag: for tools)
+          } else if (best) { sides.push([best.p, best.q, S.name, a, b]); picked.set(sideKey(a, b, away), best); }
         }
         continue;
       }
-      const parts = [...S.balls.map((n) => [n, ims[n]]), ...S.rings.map((n) => [n, ringIms[n]])];
+      const names = [...S.balls, ...S.rings], es = groupIms(names), parts = names.map((n, k) => [n, es[k]]);
       if (parts.some(([, e]) => !e)) continue;   // (a part behind the eye)
       for (const { i, j, p, q } of hullSides(parts.map(([, e]) => e))) sides.push([p, q, S.name, parts[i][0], parts[j][0]]);   // (its solid and parts: for tools)
     }
@@ -1540,19 +1939,24 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
     const chains = [];
     const envelopes = [];
     const archs = [];
-    const betweens = [];
-    for (const { ball, from, along, until, away, web, depth, toe, other, chain, envelope, minus, arch, draw, part, webs: withWebs, joined, between, round } of r.outlines || []) {
-      if (between) { betweens.push({ between, round }); continue; }
+    const betweens = [], paths = [], crossCurves = [], crossOf = new Map();
+    const webKnuckles = new Set();   // (the knuckles whose runs the needed webs use)
+    for (const { between } of r.outlines || []) if (between && need('web', between)) between.forEach((n) => webKnuckles.add(n));
+    for (const { ball, from, along, until, away, web, depth, toe, other, chain, envelope, minus, arch, draw, part, webs: withWebs, joined, between, round, path, crossCurve, toward } of r.outlines || []) {
+      if (crossCurve) { if (debug.on || need('cross', crossCurve)) crossCurves.push({ crossCurve, toward, round }); continue; }
+      if (path) { paths.push(path); continue; }
+      if (between) { if (debug.on || need('web', between)) betweens.push({ between, round }); continue; }
       if (web) { webs.push({ web, depth, part }); continue; }
       if (chain) { chains.push({ toe, other, chain }); continue; }
       if (envelope) { envelopes.push({ envelope, minus, withWebs, joined }); continue; }
       if (arch) { archs.push(arch); continue; }
+      if (along && !draw && !debug.on && !webKnuckles.has(along[1])) continue;   // (the webs' runs only: none needed here)
       if (along) {
         // (U: of the until pair's two sides, the one on L's side on screen, its outward normal nearest L's: picking it by `away`
         // too put the two on opposite sides in views where up and down are nearly across the screen, crossing along the toe)
         // (no `away`: both sides of the pair, each its own run)
         const C = ims[until[0]], D = ims[until[1]], E0s = away ? [picked.get(sideKey(along[0], along[1], away))].filter(Boolean)
-          : ims[along[0]] && ims[along[1]] ? hullSides([ims[along[0]], ims[along[1]]]) : [];
+          : imOf(along[0], along[1]) && imOf(along[1], along[0]) ? hullSides([imOf(along[0], along[1]), imOf(along[1], along[0])]) : [];
         for (const E0 of E0s) {
         const L = E0.i === 0 ? E0 : { ...E0, p: E0.q, q: E0.p };   // (p on a's circle, q on b's: a hull edge runs from ball i to j)
         let U = null, ud = Infinity;
@@ -1574,17 +1978,22 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
         }
         continue;
       }
-      const A = ims[from], B = ims[ball];
-      if (!A || !B) continue;
-      const E = hullSides([A, B]), enter = E.find((q) => q.j === 1), leave = E.find((q) => q.i === 1);
-      if (!enter || !leave) continue;   // (one circle covers the other)
-      const a0 = ellipseParam(B, enter.t), d = (((ellipseParam(B, leave.t) - a0) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
-      arcs.push({ e: B, a0, a1: a0 + d });
+      // (from: one ball or several; the hull of ball and them: each stretch where ball is on it, from the edge entering it to the
+      // next edge, leaving it; those edges are the blue lines joining ball to its neighbors on the hull)
+      const B = ims[ball], F = from.map((n) => ims[n]);
+      if (!B || F.some((e) => !e)) continue;
+      const E = hullSides([B, ...F]);
+      for (let k = 0; k < E.length; k++) {
+        const enter = E[k], leave = E[(k + 1) % E.length];
+        if (enter.j !== 0 || leave.i !== 0 || E.length < 2) continue;   // (none: ball inside the others' hull, or covering them)
+        const a0 = ellipseParam(B, enter.t), d = (((ellipseParam(B, leave.t) - a0) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+        arcs.push({ e: B, a0, a1: a0 + d });
+      }
     }
     // WEBS: per neighboring pair of toes, each toe's run whose neck end is nearer the other toe's neck (its facing side), and the
     // half ellipse from one end to the other: center the ends' middle M, semi-diameters U = A - M and V = depth |U| along the two
     // runs' mean direction from tip to neck; sampled (a polyline, drawn dashed)
-    const webLines = [];
+    const webLines = [], webbing = [], webRegions = [];
     // BETWEEN the toes, the WEBBING: per neighboring pair of knuckles, their knuckle - neck runs that face each other (each
     // knuckle's run whose pinch end is nearer the other toe's neck center). From each pinch end A, B the run goes toward its
     // knuckle; the two lines A + s da, B + t db meet at X. Only when they make a triangle (s > 0 and t > 0: X lies toward the
@@ -1610,8 +2019,14 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       const M = { x: (A.x + B.x) / 2, y: (A.y + B.y) / 2 }, Qa = ra.q, Qb = rb.q;
       const mx = X.x - M.x, my = X.y - M.y, qx = Qb.x - Qa.x, qy = Qb.y - Qa.y, qd = mx * qy - my * qx;
       let w = round;
+      // (FIX 2026-12-02: the big toe's web vanished at some angles, Debug too: its large knuckle's tangent end lies so far forward on
+      // screen that the knuckle ends' line passed the chord (f <= 0: 46 of 600 random views on mtp1, 1-6 on the others). The cap is
+      // now the larger of that line's and the knuckles' CENTERS' line (the web's region closes through the centers, so the arc stays
+      // short of it): unchanged wherever the old cap allowed a web, continuous, and none only when even the centers pass the chord)
+      const fOf = (P, Q) => { const ux = Q.x - P.x, uy = Q.y - P.y, d = mx * uy - my * ux; return Math.abs(d) > 1e-12 ? ((P.x - M.x) * uy - (P.y - M.y) * ux) / d : -Infinity; };
+      const fc = fOf(ims[ka].center, ims[kb].center);
       if (Math.abs(qd) > 1e-12) {
-        const f = ((Qa.x - M.x) * qy - (Qa.y - M.y) * qx) / qd;
+        const f = Math.max(((Qa.x - M.x) * qy - (Qa.y - M.y) * qx) / qd, fc);
         if (f <= 0) continue;   // (the knuckle ends' line passes the chord: no room for a web)
         if (f < 1 && w / (1 + w) > f) w = f / (1 - f);
       }
@@ -1619,7 +2034,32 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
         const t = n / 32, a = (1 - t) * (1 - t), b = 2 * w * t * (1 - t), c = t * t, d = a + b + c;
         pts.push({ x: (a * A.x + b * X.x + c * B.x) / d, y: (a * A.y + b * X.y + c * B.y) / d });
       }
-      webLines.push(pts);
+      webbing.push(pts);   // (drawn BLUE, with the solids' sides)
+      const W = [...pts, ims[kb].center, ims[ka].center]; W.tag = 'web ' + ka + ' ' + kb; webRegions.push(W);   // (for the skin fill: closed through the knuckles' centers)
+    }
+    // CROSS CURVES (rig.js crossCurve): the two crossed lines L1 = p1 -> q1 and L2 = p2 -> q2 (p on a, q on b); p1 and q2 lie on
+    // the same side, as do p2 and q1. Per side the Bezier (p1, C, q2) or (p2, C, q1), C the lines' crossing: tangent to a's
+    // circle at p1 (along L1) and to b's at q2 (along L2). The side whose chord's middle is nearer `toward`'s center.
+    for (const { crossCurve: [na, nb], round } of crossCurves) {
+      const A = imOf(na, nb), B = imOf(nb, na);
+      if (!A || !B) continue;
+      const X = innerTangents(A, B);
+      if (X.length !== 2) continue;   // (overlapping circles: no crossed lines)
+      const [L1, L2] = X, dx = L1.q.x - L1.p.x, dy = L1.q.y - L1.p.y, ex = L2.q.x - L2.p.x, ey = L2.q.y - L2.p.y, den = dx * ey - dy * ex;
+      if (Math.abs(den) < 1e-12) continue;
+      const s = ((L2.p.x - L1.p.x) * ey - (L2.p.y - L1.p.y) * ex) / den, C = { x: L1.p.x + s * dx, y: L1.p.y + s * dy };
+      // (BOTH sides, the user: one each side of the crossing; `toward` no longer picks)
+      const two = [];
+      for (const [P, Q] of [[L1.p, L2.q], [L2.p, L1.q]]) {
+        const pts = [];
+        for (let n = 0; n <= 32; n++) {
+          const t = n / 32, a = (1 - t) * (1 - t), b = 2 * round * t * (1 - t), c = t * t, d = a + b + c;
+          pts.push({ x: (a * P.x + b * C.x + c * Q.x) / d, y: (a * P.y + b * C.y + c * Q.y) / d });
+        }
+        webbing.push(pts);   // (blue, with the webbing)
+        two.push(pts);
+      }
+      crossOf.set(na + '|' + nb, [...two[0], ...[...two[1]].reverse()]);   // (the skin between them: one curve out, the other back)
     }
     // A toe's side run is WEBBED (faces its neighbor) when the neighbor's neck center lies beyond the run's line, on its outward
     // side (the hull edge's normal angle t): seen from above one side of each inner toe; seen from the side neither (the neighbor
@@ -1680,6 +2120,39 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       if (pts.length > 1) webLines.push(pts);
       }
     }
+    // PATHS: per side of the first pair's two blue lines, a line through the chain of balls: per next pair, its blue line whose
+    // outward normal is nearest the last one's (the same side of the screen); at the ball between them, the two segments'
+    // crossing when they cross (the concave side), else round its circle from one's tangent point to the other's, the short way
+    // (the convex side: green over the purple circle, no gap). Each from its end on the first circle to its end on the last.
+    for (const path of paths) {
+      const E = path.map((n) => imOf(n, null));
+      if (E.some((e) => !e)) continue;
+      const pairs = path.slice(1).map((_, k) => hullSides([E[k], E[k + 1]]).map((c) => (c.i === 0 ? c : { ...c, p: c.q, q: c.p })));   // (p on ball k, q on k + 1)
+      if (pairs.some((P) => !P.length)) continue;   // (one circle covers the other)
+      for (const first of pairs[0]) {
+        let prev = first;
+        const pts = [first.p];
+        for (let k = 1; k < pairs.length; k++) {
+          let L = null, ld = Infinity;
+          for (const c of pairs[k]) { const d = Math.abs(angDiff(prev.t, c.t)); if (d < ld) { ld = d; L = c; } }
+          const dx = prev.q.x - prev.p.x, dy = prev.q.y - prev.p.y, ex = L.q.x - L.p.x, ey = L.q.y - L.p.y, den = dx * ey - dy * ex;
+          let hit = null;
+          if (Math.abs(den) > 1e-9) {
+            const wx = L.p.x - prev.p.x, wy = L.p.y - prev.p.y, s0 = (wx * ey - wy * ex) / den, u = (wx * dy - wy * dx) / den;
+            if (s0 >= 0 && s0 <= 1 && u >= 0 && u <= 1) hit = { x: prev.p.x + s0 * dx, y: prev.p.y + s0 * dy };
+          }
+          if (hit) pts.push(hit);
+          else {
+            pts.push(prev.q);
+            const dt = angDiff(prev.t, L.t), n = Math.max(2, Math.ceil(Math.abs(dt) * 24));
+            for (let m = 1; m <= n; m++) pts.push(ellipsePoint(E[k], prev.t + (dt * m) / n));
+          }
+          prev = L;
+        }
+        pts.push(prev.q);
+        webLines.push(pts);
+      }
+    }
     // ARCHES: a cubic from P0, `start` along the `from` side from its first ball (heading along it, away from that ball), to P3,
     // `end` along the `to` side from its second ball (arriving along it, toward that ball); handles `handle` x |P3 - P0|; while
     // `facing` faces the eye
@@ -1714,9 +2187,9 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
     // drawn, inside tests by winding; a part whose circles are not all on screen is left out)
     for (const { envelope, minus, withWebs, joined } of envelopes) {
       const joinedSet = new Set(joined || []);
-      const im = (n) => ims[n] || ringIms[n];   // (balls or rings)
-      const named = (typeof envelope[0] === 'string' ? [envelope] : envelope).filter((g) => g.every((n) => im(n)));
-      const loops = named.map((g) => { const L = hullLoop(g.map(im)); L.names = g; return L; }), cuts = minus.map((g) => g.map(im)).filter((g) => g.every((e) => e)).map(hullLoop);
+      // (balls or rings; one crossing the eye's plane: its stand-in toward a part in front, groupIms)
+      const named = (typeof envelope[0] === 'string' ? [envelope] : envelope).map((g) => [g, groupIms(g)]).filter(([, es]) => es.every((e) => e));
+      const loops = named.map(([g, es]) => { const L = hullLoop(es); L.names = g; return L; }), cuts = minus.map(groupIms).filter((g) => g.every((e) => e)).map(hullLoop);
       if (withWebs) for (const { pts, close } of webParts) {
         const a = ims[close[0]], b = ims[close[1]];
         if (!a || !b) continue;
@@ -1764,7 +2237,156 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       if (floating.size) pieces = trace(loops.filter((L) => !floating.has(L)));
       webLines.push(...pieces);
     }
-    skeletons.push({ J: onScreen(r.joints), bones: r.bones, lines: boneLines(r.joints, r.bones), rings: [...Object.values(ringIms), ...Object.values(ims)], sides, arcs, runs, webs: webLines });
+    // SKIN fill: the union of rig.js SKIN_HULLS' hulls on screen (a part crossing the eye's plane: its stand-in, groupIms; a hull
+    // with a part missing is left out) and the webbing's regions, each loop turned the same way, filled nonzero as one path
+    const skin = [];
+    for (const g of r.skin || []) {
+      if (!need(g.poly ? 'poly' : g.crossRegion ? 'cross' : g.bend ? 'bend' : 'hull', g.poly || g.crossRegion || g.bend || g)) continue;   // (the skin table)
+      if (g.poly) { const es = g.poly.map((n) => imOf(n, null)); if (es.every((e) => e)) { const L = es.map((e) => ({ ...e.center })); L.tag = 'poly ' + g.poly.join(' '); skin.push(L); } continue; }
+      if (g.crossRegion) { const L = crossOf.get(g.crossRegion[0] + '|' + g.crossRegion[1]); if (L) { L.tag = 'cross ' + g.crossRegion.join(' '); skin.push(L); } continue; }
+      if (g.bend) {   // (a bent side's region: its curve, then the far part's, via's and the near part's centers)
+        const pts = bentOf.get(g.bend[0] + '|' + g.bend[1]), [ea, eb] = groupIms(g.bend), ev = imOf(g.via, g.bend[0]);
+        if (pts && ea && eb && ev) { const L = [...pts, eb.center, ev.center, ea.center]; L.tag = 'bend ' + g.bend.join(' '); skin.push(L); }
+        continue;
+      }
+      const es = groupIms(g); if (es.every((e) => e)) { const L = hullLoop(es); L.tag = 'hull ' + g.join(' '); skin.push(L); }   // (tag: which part, for tools)
+    }
+    skin.push(...webRegions);
+    for (const sd of ['L', 'R']) if (lodOf[sd]) for (const g of minOf[sd] >= 1 ? r.minimal.hulls[sd] : r.skinLod[sd]) { const es = groupIms(g); if (es.every((e) => e)) { const L = hullLoop(es); L.tag = 'lod ' + g.join(' '); skin.push(L); } }
+    // (MORPHING, 0 < d < 1: SKIN_GROW's pieces at t = 1 - d, each part's image: a ball's, a center's (a point), a sliding ball's)
+    for (const sd of ['L', 'R']) {
+      const t = 1 - detailOf[sd];
+      if (!(t > 0) || lodOf[sd]) continue;
+      for (const g of r.skinLod.grow[sd]) {
+        const es = g.map((n) => {
+          if (typeof n === 'string') return imOf(n, null);
+          if (n.point) { const B = ballOf[n.point]; return B && depthOf(B.center) > NEAR ? { center: projectPoint(B.center), a: 1e-6, b: 1e-6, angle: 0 } : null; }
+          const P = ballOf[n.from], Q = ballOf[n.to];
+          if (!P || !Q) return null;
+          const c = { x: P.center.x + (Q.center.x - P.center.x) * t, y: P.center.y + (Q.center.y - P.center.y) * t, z: P.center.z + (Q.center.z - P.center.z) * t };
+          const R = Math.max(1e-9, n.zero ? Q.radius * t : P.radius + (Q.radius - P.radius) * t);
+          if (depthOf(c) - R <= NEAR) return null;
+          const e = ellipsoidImage(projector, c, [[X, R], [Y, R], [Z, R]]);
+          return e ? { center: { x: e.x, y: e.y }, a: e.a, b: e.b, angle: e.angle } : null;
+        });
+        if (es.every((e) => e)) { const L = hullLoop(es); L.tag = 'grow ' + sd; skin.push(L); }
+      }
+    }
+    for (const L of skin) {
+      let A = 0;
+      for (let k = 0; k < L.length; k++) { const p = L[k], q = L[(k + 1) % L.length]; A += p.x * q.y - q.x * p.y; }
+      if (A < 0) L.reverse();
+    }
+    // NAILS (rig.js NAIL / NAILS): per toe the visible nail: two straight 3D EDGES (from its start on the cone from the neck ball
+    // to the tip ball, to the free edge's ends on the tip ball) and the FREE EDGE, a screen parabola between those ends through
+    // the projected middle point; green Debug lines and darker-skin TEXTURE LINES, each kept where its band lies inside the toe
+    const nails = [], textures = [];   // (textures: rendered texture lines, { pts, widths (design units), color })
+    const sub3 = (a, b) => ({ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }), dot3 = (a, b) => a.x * b.x + a.y * b.y + a.z * b.z;
+    const unit3 = (a) => { const l = Math.hypot(a.x, a.y, a.z) || 1; return { x: a.x / l, y: a.y / l, z: a.z / l }; };
+    const lerp3 = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t });
+    for (const N of r.nails || []) {
+      if (lodOf[N.toe.slice(-1)]) continue;   // (a small foot: its nails are under a pixel anyway)
+      const Bn = ballOf[N.neck], Bt = ballOf[N.toe];
+      if (!Bn || !Bt || !N.guide) continue;
+      // (up: the TOE'S OWN, from its tip toward its nail guide (rig.js, rolled per toe), made square to the toe)
+      const T = Bt.center, rt = Bt.radius, len = Math.hypot(T.x - Bn.center.x, T.y - Bn.center.y, T.z - Bn.center.z);
+      const ax = unit3(sub3(T, Bn.center)), u0 = sub3(N.guide, T), ud = dot3(u0, ax);
+      const up = unit3({ x: u0.x - ax.x * ud, y: u0.y - ax.y * ud, z: u0.z - ax.z * ud });
+      const sd = { x: ax.y * up.z - ax.z * up.y, y: ax.z * up.x - ax.x * up.z, z: ax.x * up.y - ax.y * up.x };
+      const be = (N.tip * Math.PI) / 180, cb = Math.cos(be), sb = Math.sin(be), w = (N.width * Math.PI) / 180;
+      const round = (ps) => ({ x: up.x * Math.cos(ps) + sd.x * Math.sin(ps), y: up.y * Math.cos(ps) + sd.y * Math.sin(ps), z: up.z * Math.cos(ps) + sd.z * Math.sin(ps) });
+      // (the tip ball's point `tip` forward of the top, ps round from it: the free edge's circle; its normal is the ball's)
+      const tipN = (ps) => { const q = round(ps); return { x: q.x * cb + ax.x * sb, y: q.y * cb + ax.y * sb, z: q.z * cb + ax.z * sb }; };
+      const at3 = (ps) => { const n = tipN(ps); return { x: T.x + n.x * rt, y: T.y + n.y * rt, z: T.z + n.z * rt }; };
+      // (the cone's point at t (neck 0, tip 1), ps round from the top: the edges' start)
+      const on = (t, ps) => {
+        const c = lerp3(Bn.center, T, t), rr = Bn.radius + (rt - Bn.radius) * t, n = round(ps);
+        return { p: { x: c.x + n.x * rr, y: c.y + n.y * rr, z: c.z + n.z * rr }, n, r: rr };
+      };
+      const front = (p) => depthOf(p) > NEAR;
+      // GROWTH (texture lines): one for the whole nail, from its full width on screen at the tip ball's center
+      const g = N.line && front(T) ? textureGrowth(N.line.width * projectPoint(T).scale * fit) : 0;
+      const wh = N.line ? (N.line.width * g) / 2 : 0;   // (the drawn half width, world units)
+      // VISIBLE WITH ITS WIDTH: a line point is kept only where the band's half width (and its round end, the same radius) stays
+      // inside the part's outline. On a ball of radius r, a point whose normal makes n . e with the unit view direction e lies
+      // r (1 - sqrt(1 - (n . e)^2)) inside the outline: at least wh when n . e >= m = sqrt(1 - (1 - wh / r)^2), i.e.
+      // n . (eye - c) >= r + m |eye - c| (c = p - r n; m = 0: just facing). `vis` > 0 there.
+      const margin = (rr) => { const q = Math.max(0, 1 - Math.min(1, wh / rr)); return Math.sqrt(1 - q * q); };
+      const visAt = (p, n, rr) => { const E = sub3(camPos, { x: p.x - n.x * rr, y: p.y - n.y * rr, z: p.z - n.z * rr }); return dot3(n, E) - rr - margin(rr) * Math.hypot(E.x, E.y, E.z); };
+      // the START: `length` back along the toe from the free edge's middle (its axial place r sin(tip)), on the cone
+      const ts = Math.max(0, 1 + (rt * sb - N.length) / len);
+      // the two EDGES, start -> free edge's end: straight in 3D; along each, the normal and radius blended from the cone's at the
+      // start to the ball's at the end; clipped to its visible stretch (sampled, the longest run, its ends bisected)
+      for (const ph of [-w, w]) {
+        const S0 = on(ts, ph), n1 = tipN(ph), P1 = at3(ph);
+        const pt = (s) => { const p = lerp3(S0.p, P1, s), n = unit3(lerp3(S0.n, n1, s)), rr = S0.r + (rt - S0.r) * s; return { p, n, rr }; };
+        const vis = (s) => { const q = pt(s); return visAt(q.p, q.n, q.rr); };
+        const K = 24, ss = [...Array(K + 1).keys()].map((k) => k / K), vs = ss.map(vis);
+        let best = null;
+        for (let k = 0; k <= K; k++) if (vs[k] > 0) { let e = k; while (e + 1 <= K && vs[e + 1] > 0) e++; if (!best || e - k > best[1] - best[0]) best = [k, e]; k = e; }
+        if (!best) continue;
+        const edge = (i, j) => { let lo = ss[i], hi = ss[j]; for (let n = 0; n < 30; n++) { const m = (lo + hi) / 2; if (vis(m) > 0) lo = m; else hi = m; } return lo; };   // (i visible, j not)
+        const sa = best[0] > 0 ? edge(best[0], best[0] - 1) : 0, sb2 = best[1] < K ? edge(best[1], best[1] + 1) : 1;
+        if (!(sb2 > sa)) continue;
+        const pa = pt(sa).p, pb = pt(sb2).p;
+        if (!front(pa) || !front(pb)) continue;
+        nails.push([projectPoint(pa), projectPoint(pb)]);
+        if (g > 0) {
+          const pts = [], widths = [];
+          for (let k = 0; k <= 8; k++) { const q = projectPoint(pt(sa + ((sb2 - sa) * k) / 8).p); pts.push(q); widths.push(N.line.width * g * q.scale); }
+          textures.push({ pts, widths, color: N.line.color, on: ims[N.toe] });
+        }
+      }
+      // the FREE EDGE: the curve's parameter t stands for the angle psi = -w + 2 w t round the free edge's circle on the tip ball.
+      // Its part visible with the band's width is, in closed form, cos(tip) R cos(psi - phi) + sin(tip) (ax . E) >= r + m |E|
+      // (E = eye - T, A = up . E, B = side . E, R = hypot(A, B), phi = atan2(B, A)). The curve is drawn over that range only,
+      // each cut end moved (the shift spread linearly along the drawn part, so the other end stays put) onto the projected 3D
+      // point there, half a width inside the toe's outline, so the band and its round end stop at the toe's edge.
+      const E = sub3(camPos, T), A = dot3(up, E), B = dot3(sd, E), RR = Math.hypot(A, B) * cb;
+      const need = rt + margin(rt) * Math.hypot(E.x, E.y, E.z) - sb * dot3(ax, E), P1 = at3(-w), Q1 = at3(w), M1 = at3(0);
+      if (front(P1) && front(Q1) && front(M1) && RR > 1e-12) {
+        const ratio = need / RR, phi = Math.atan2(B, A);
+        let lo = -w, hi = w;
+        if (ratio >= 1) hi = lo;   // (none of it)
+        else if (ratio > -1) { const h = Math.acos(ratio); lo = Math.max(-w, phi - h); hi = Math.min(w, phi + h); }
+        if (hi > lo) {
+          const P = projectPoint(P1), Q = projectPoint(Q1), M = projectPoint(M1);
+          const C = { x: 2 * M.x - (P.x + Q.x) / 2, y: 2 * M.y - (P.y + Q.y) / 2 };   // (the parabola through M at its middle)
+          const curve = (t) => { const a = (1 - t) * (1 - t), b = 2 * t * (1 - t), c = t * t; return { x: a * P.x + b * C.x + c * Q.x, y: a * P.y + b * C.y + c * Q.y }; };
+          const t0 = (lo + w) / (2 * w), t1 = (hi + w) / (2 * w);
+          const shift = (ps, t, cut) => { if (!cut) return { x: 0, y: 0 }; const S = at3(ps); if (!front(S)) return { x: 0, y: 0 }; const s = projectPoint(S), c = curve(t); return { x: s.x - c.x, y: s.y - c.y }; };
+          const d0 = shift(lo, t0, lo > -w), d1 = shift(hi, t1, hi < w), pts = [];
+          const n = Math.max(2, Math.ceil(24 * (t1 - t0)));
+          for (let k = 0; k <= n; k++) {
+            const f = k / n, c = curve(t0 + (t1 - t0) * f);
+            pts.push({ x: c.x + d0.x * (1 - f) + d1.x * f, y: c.y + d0.y * (1 - f) + d1.y * f });
+          }
+          nails.push(pts);
+          if (g > 0) {   // (the TEXTURE LINE: the same curve, each sample's width from its own 3D point)
+            const widths = pts.map((_, k) => { const S = at3(lo + (hi - lo) * (k / n)); return front(S) ? N.line.width * g * projectPoint(S).scale : 0; });
+            textures.push({ pts, widths, color: N.line.color, on: ims[N.toe] });   // (on: the outline it lies in, for tools)
+          }
+        }
+      }
+    }
+    // (shading and depth: shadingNow / depthNow, above)
+    const shading = shadingNow(null), depth = depthNow();
+    // (KEPT for reuse: only when every ball and ring considered has its own image (no stand-ins at the eye's plane, which are not
+    // affine); `turn`: with texture lines, the toes' size on screen (design px) their cut ends move by per radian the view turns)
+    if (!debug.on) {
+      let full = true;
+      for (const b of r.balls || []) if (considered(b) && !ims[b.name]) full = false;
+      for (const g of r.rings || []) if (!ringIms[g.name]) full = false;
+      const vb = skinNames.map((n) => ballOf[n] && ballOf[n].center).filter(Boolean);
+      const vc = vb.length ? vb.reduce((a, p) => ({ x: a.x + p.x / vb.length, y: a.y + p.y / vb.length, z: a.z + p.z / vb.length }), { x: 0, y: 0, z: 0 }) : camPos;
+      const vx = camPos.x - vc.x, vy = camPos.y - vc.y, vz = camPos.z - vc.z, vl = Math.hypot(vx, vy, vz) || 1;
+      let turn = 0;
+      if (textures.length) for (const sd of ['L', 'R']) if (!lodOf[sd] && footPx[sd] < Infinity) turn = Math.max(turn, (0.35 * footPx[sd]) / fit);
+      const snap = (o) => { const s = {}; for (const k in o) { const e = o[k]; s[k] = { cx: e.center.x, cy: e.center.y, a: e.a, b: e.b, angle: e.angle }; } return s; };
+      r.kept = { ok: full, ims: snap(ims), rings: snap(ringIms), detail: { ...detailOf }, minimal: { ...minOf }, skin, textures: textures.map((t) => ({ pts: t.pts.map((q) => ({ x: q.x, y: q.y })), widths: t.widths.slice(), color: t.color })),
+        exempt: shading ? shading.exempt : [], shaded: !!shading, view: { c: vc, x: vx / vl, y: vy / vl, z: vz / vl }, turn };
+    } else r.kept = null;
+    skeletons.push({ depth, skin, nails, textures, shading, J: debug.on ? onScreen(r.joints) : {}, bones: r.bones, lines: debug.on ? boneLines(r.joints, r.bones) : [], rings: [...Object.values(ringIms), ...Object.values(ims)], curves, sides, webbing: [...webbing, ...bends], arcs, runs, webs: webLines });
   }
   return { t0, t1, fit, view, darkMode, shapes, shadows, stats, frameNo, projectPoint, camPos, forward: basis.forward, skeletons,
     pixelGround, basis, persp: projector.persp, casters, field: terrain && terrain.F, lamps,
@@ -1878,27 +2500,135 @@ export function drawIllusion2D(ctx, canvas, F) {
   return stats;
 }
 
+// The model scene's SKIN: the union of its loops filled in one tone, its texture lines, then the shading's fades. With shading
+// (rig.js SHADING) the tone is the shade tone mixed toward the lit one by `level` (textures alike); the DARK FADE is the inner
+// shadow of the outline (plus the exempt hulls) moved toward the light, blurred, in the shade tone, clipped to the outline; the
+// LIGHT FADE the same moved away from the light, in the lit tone.
+const mixHex = (a, b, t) => {
+  const A = parseInt(a.slice(1), 16), B = parseInt(b.slice(1), 16), ch = (s) => Math.round(((A >> s) & 255) * (1 - t) + ((B >> s) & 255) * t);
+  return '#' + ((1 << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)).toString(16).slice(1);
+};
+const loopsPath = (loops) => { const P = new Path2D(); for (const L of loops) { P.moveTo(L[0].x, L[0].y); for (const q of L) P.lineTo(q.x, q.y); P.closePath(); } return P; };
+// FADES (2026-12-02; about 15-22 ms a frame in Chrome at first: the skin is a complex path, about 70 overlapping loops, and every
+// fill or CLIP of it costs; a clip the most). Now:
+// - the skin, its texture lines and the fades are drawn on a LAYER over the outline's box (device px), then copied to the frame
+//   once: the fades go on with 'source-atop' (only where the layer has skin), so no clip;
+// - the MASK (the layer's skin scaled down, no path fill, plus the exempt hulls), once per scale, at a scale where the fade's blur is
+//   FADE_SIGMA_PX (at most FADE_MAX_SCALE of full size); each fade is then image work only: its color, erased by the mask moved
+//   and blurred in the same step (leaving the blurred inner shadow), drawn scaled up (bilinear);
+// - without fades (Light off, or no DOM): the skin is filled straight on the frame.
+const FADE_SIGMA_PX = 3, FADE_MAX_SCALE = 0.5, FADE_MIN_PX = 2, FADE_FULL_PX = 3;
+let fadeMask = null, fadeLayer = null, skinLayer = null;
+// What a skin draws, shared by every backend (k: device px per design px): its fill color, its texture bands (loops, colors), the
+// outline its fades are measured against (the skin plus `exempt`), and its FADES { sigma, dx, dy (device px), color, alpha }.
+export function skinParts(sk, k, gpu = false) {
+  const S = sk.shading, tone = (c) => (S ? mixHex(shadeOf(c), litOf(c), S.level) : c);
+  const textures = [];
+  // (gpu with a REUSED skin (`sk.reuse`): the colors only, in the kept bands' order; plan.js maps their cached triangles)
+  if (gpu && sk.reuse) { for (const t of sk.reuse.K.textures) if (t.pts.length >= 2) textures.push({ color: tone(t.color) }); }
+  else for (const { pts, widths, color } of sk.textures || []) if (pts.length >= 2) textures.push({ loop: bandLoop(pts, widths), color: tone(color) });
+  const fades = !S || !(k > 0) ? [] : [[S.dark, 1, shadeOf(SKIN)], [S.light, -1, litOf(SKIN)]].map(([th, sg, color]) => {
+    const t = th * k, sigma = t / 2;   // (thickness, device px)
+    // (a fade under FADE_MIN_PX shows nothing but costs its whole pass: skipped, and faded in by opacity up to FADE_FULL_PX so it
+    // does not pop)
+    const u = Math.max(0, Math.min(1, (t - FADE_MIN_PX) / (FADE_FULL_PX - FADE_MIN_PX)));
+    return { on: u > 0, alpha: u * u * (3 - 2 * u), sigma, dx: S.dir.x * S.sin * t * sg, dy: S.dir.y * S.sin * t * sg, color };
+  }).filter((f) => f.on);
+  return { color: tone(SKIN), textures, exempt: S && !(gpu && sk.reuse) ? S.exempt : [], fades };
+}
+const scratchCanvas = (c, w, h) => { if (!c) c = document.createElement('canvas'); if (c.width < w || c.height < h) { c.width = Math.max(c.width, w); c.height = Math.max(c.height, h); } return c; };
+function drawSkin(ctx, sk) {
+  const S = sk.shading;
+  const skinPath = loopsPath(sk.skin);
+  const T = S && ctx.canvas && typeof document !== 'undefined' && ctx.getTransform ? ctx.getTransform() : null;
+  const k = T ? Math.hypot(T.a, T.b) : 0;
+  const parts = skinParts(sk, k), fades = parts.fades;
+  const paintSkin = (c) => {   // (the fill and its texture lines, on c in design space)
+    c.fillStyle = parts.color;
+    c.fill(skinPath);
+    for (const { loop, color } of parts.textures) { c.fillStyle = color; c.fill(loopsPath([loop])); }
+  };
+  if (!fades.length) { paintSkin(ctx); return; }
+  // the box, device px (padded by the blur's reach and the shift)
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const L of sk.skin) for (const q of L) { const X = T.a * q.x + T.c * q.y + T.e, Y = T.b * q.x + T.d * q.y + T.f; x0 = Math.min(x0, X); y0 = Math.min(y0, Y); x1 = Math.max(x1, X); y1 = Math.max(y1, Y); }
+  const pad = Math.ceil(Math.max(...fades.map((f) => 3 * f.sigma + Math.abs(f.dx) + Math.abs(f.dy))) + 2);
+  const bx = Math.floor(Math.max(0, x0 - pad)), by = Math.floor(Math.max(0, y0 - pad));
+  const bw = Math.ceil(Math.min(ctx.canvas.width, x1 + pad)) - bx, bh = Math.ceil(Math.min(ctx.canvas.height, y1 + pad)) - by;
+  if (bw <= 0 || bh <= 0) { paintSkin(ctx); return; }
+  skinLayer = scratchCanvas(skinLayer, bw, bh);
+  const L = skinLayer.getContext('2d');
+  L.setTransform(1, 0, 0, 1, 0, 0); L.globalCompositeOperation = 'source-over'; L.clearRect(0, 0, bw + 1, bh + 1);
+  L.setTransform(T.a, T.b, T.c, T.d, T.e - bx, T.f - by);
+  paintSkin(L);
+  L.setTransform(1, 0, 0, 1, 0, 0);
+  L.globalCompositeOperation = 'source-atop';   // (the fades only where the layer has skin: no clip)
+  L.imageSmoothingEnabled = true;
+  let maskScale = -1, exemptPath = null;
+  for (const { sigma, dx, dy, color, alpha } of fades) {
+    const sc = Math.min(FADE_MAX_SCALE, FADE_SIGMA_PX / sigma), sw = Math.max(1, Math.ceil(bw * sc)), sh = Math.max(1, Math.ceil(bh * sc));
+    fadeMask = scratchCanvas(fadeMask, sw, sh); fadeLayer = scratchCanvas(fadeLayer, sw, sh);
+    const m = fadeMask.getContext('2d'), f = fadeLayer.getContext('2d');
+    if (sc !== maskScale) {   // (the mask: the layer's skin, scaled down (its alpha: 'source-atop' keeps it), and the exempt hulls)
+      m.setTransform(1, 0, 0, 1, 0, 0); m.clearRect(0, 0, sw + 1, sh + 1);
+      m.imageSmoothingEnabled = true;
+      m.drawImage(skinLayer, 0, 0, bw, bh, 0, 0, sw, sh);
+      if (S.exempt.length) {
+        m.setTransform(T.a * sc, T.b * sc, T.c * sc, T.d * sc, (T.e - bx) * sc, (T.f - by) * sc);
+        m.fillStyle = '#000'; m.fill(exemptPath || (exemptPath = loopsPath(S.exempt)));
+      }
+      maskScale = sc;
+    }
+    // (the color minus the BLURRED mask, moved: erasing with a blurred mask leaves the blurred inner shadow in one step)
+    f.setTransform(1, 0, 0, 1, 0, 0); f.globalCompositeOperation = 'source-over'; f.filter = 'none';
+    f.clearRect(0, 0, sw + 1, sh + 1);
+    f.fillStyle = color; f.fillRect(0, 0, sw, sh);
+    f.globalCompositeOperation = 'destination-out';
+    f.filter = `blur(${(sigma * sc).toFixed(2)}px)`;
+    f.drawImage(fadeMask, 0, 0, sw, sh, dx * sc, dy * sc, sw, sh);
+    f.filter = 'none'; f.globalCompositeOperation = 'source-over';
+    L.globalAlpha = alpha;
+    L.drawImage(fadeLayer, 0, 0, sw, sh, 0, 0, bw, bh);
+    L.globalAlpha = 1;
+  }
+  L.globalCompositeOperation = 'source-over';
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(skinLayer, 0, 0, bw, bh, bx, by, bw, bh);
+  ctx.restore();
+}
+
 // What is drawn over a frame in Canvas 2D whatever the backend (ctx in design space): the ground edit's aim, the Debug view.
 function drawOverlay(ctx, F) {
   const { fit, view, darkMode, shapes } = F;
   if (F.skeletons && F.skeletons.length) {   // the figures' skeletons (temporary): red bones, joints as dots, over everything
+    if (skinFill.on && !F.skinDrawn) for (const sk of F.skeletons) if (sk.skin && sk.skin.length) drawSkin(ctx, sk);   // (unless the GPU backend drew them: F.skinDrawn)   // (under every line; the Fill button)
     ctx.strokeStyle = ctx.fillStyle = '#ff0000'; ctx.lineWidth = 1.5 / fit; ctx.lineCap = 'round';
-    for (const { J, lines } of F.skeletons) {
+    if (debug.on) for (const { J, lines } of F.skeletons) {   // (the red skeleton: with Debug only, 2026-12-02)
       ctx.beginPath();
       for (const [p, q] of lines) { ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); }
       ctx.stroke();
       for (const k in J) if (J[k]) { ctx.beginPath(); ctx.arc(J[k].x, J[k].y, 2.5 / fit, 0, Math.PI * 2); ctx.fill(); }
     }
+  }
+  if (debug.on && F.skeletons && F.skeletons.length) {   // (the rigs' construction lines: with Debug only; the red skeleton always)
+    ctx.lineWidth = 1.5 / fit; ctx.lineCap = 'round';
     ctx.strokeStyle = '#a020f0';   // (the rigs' RINGS: purple, part borders)
     ctx.beginPath();
     for (const { rings } of F.skeletons) if (rings) for (const e of rings) {
       ctx.moveTo(e.center.x + e.a * Math.cos(e.angle), e.center.y + e.a * Math.sin(e.angle));
       ctx.ellipse(e.center.x, e.center.y, e.a, Math.max(e.b, 1e-6), e.angle, 0, Math.PI * 2);
     }
+    for (const { curves } of F.skeletons) if (curves) for (const pts of curves) { ctx.moveTo(pts[0].x, pts[0].y); for (const q of pts) ctx.lineTo(q.x, q.y); }
     ctx.stroke();
     ctx.strokeStyle = '#1e6fff';   // (the solids' SIDES: blue)
     ctx.beginPath();
     for (const { sides } of F.skeletons) if (sides) for (const [p, q] of sides) { ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); }
+    for (const { webbing } of F.skeletons) if (webbing) for (const pts of webbing) { ctx.moveTo(pts[0].x, pts[0].y); for (const q of pts) ctx.lineTo(q.x, q.y); }
+    ctx.stroke();
+    ctx.strokeStyle = '#39ff14';   // (the NAILS: green, solid)
+    ctx.beginPath();
+    for (const { nails } of F.skeletons) if (nails) for (const pts of nails) { ctx.moveTo(pts[0].x, pts[0].y); for (const q of pts) ctx.lineTo(q.x, q.y); }
     ctx.stroke();
     ctx.strokeStyle = '#39ff14';   // (the OUTLINES: bright green, dashed, a little thicker: the lines to render with)
     ctx.lineWidth = 2.5 / fit;

@@ -21,6 +21,8 @@ export const SEAM_PX = 1.5;
 // stroke one tone darker than the front's (Lit -> Twilight, Twilight -> Shade), `px` canvas pixels thick (the visible, outer half
 // of a stroke centered on the edge), whatever the zoom. No stroke where the two tones differ.
 export const strokes = { on: false, px: 2 };
+// The model scene's SKIN fill (the Fill button, which replaced the Strokes button: off shows the lines alone)
+export const skinFill = { on: true };
 
 // Light engine (the Light button; light.js, shading.js). One directional world light (`dir`: unit vector toward the light, world
 // axes, fixed in the world so the lit side stays put on the objects as the camera orbits; here upper-left-front of the camera's

@@ -22,11 +22,14 @@ export const RIG = [
   { name: 'thumb', parent: 'wrist', at: [0.165, 0.45, 0.04], mirror: true },
   { name: 'hip', parent: 'pelvis', at: [0.05, 0.53, 0], mirror: true },
   { name: 'knee', parent: 'hip', at: [0.04, 0.285, 0.006], r: 0.028, mirror: true },   // (r: a PLACEHOLDER, the knee about 10 cm wide)
-  // the ANKLE: the talus, the foot's top bone, held in the fork of the shin's two bones. Its ball (r: a joint ball's radius) is
-  // the talus' DOME (the trochlea): a curve of about 2 cm radius in side view whose center is the hinge's axis, so the ball sits on
-  // the axis with that radius (r 0.0115); the dome's top about 8.8 cm up. The talus is only about 3 cm wide: the ankle's width is
-  // the two MALLEOLI beside it (below).
-  { name: 'ankle', parent: 'knee', at: [0.04, 0.039, -0.006], r: 0.0115, mirror: true, turns: [
+  // the ANKLE: the talus, the foot's top bone, held in the fork of the shin's two bones; its center on the hinge's axis (the talus'
+  // dome, about 2 cm radius in side view). Its BALL is the ankle's SKIN (2026-12-02; was the dome itself, r 0.0115, 4 cm across:
+  // the back of the ankle sat about 2 cm behind its center, so the heel's back line leaned 40 degrees forward and the heel stuck
+  // out as a ball): r 0.0171, about 6 cm across (the leg's width just above the malleoli), its top about 9.8 cm up (the instep
+  // rises to about 7 cm halfway to the knuckles), the heel's back line leaning about 25 degrees. It stays clear of the LUMPS: the
+  // outer malleolus still bulges 1.07 cm or more past it, the inner one more, over the flex's whole range (they are carried by the
+  // shin, the ball turns in place). The ankle's full width is the two MALLEOLI beside it (below).
+  { name: 'ankle', parent: 'knee', at: [0.04, 0.039, -0.006], r: 0.0171, mirror: true, turns: [
     // TURNS (degrees, anatomical limits): each turns the joint's DESCENDANTS about an axis, the last listed first. FLEX (+ points
     // the toes down: plantar 50, dorsal 20) is the ankle's hinge (talocrural), its axis through the ankle's center and the TIPS of
     // both malleoli: running out, down (the outer tip 1.2 cm lower) and back (the outer tip 1.7 cm farther back); TILT (+
@@ -87,6 +90,14 @@ export const RIG = [
   // degrees down; padOut: mtp5, about 33), its back edge kept (padIn 0.046, padOut 0.0335) and its bottom on the ground.
   { name: 'padIn', parent: 'mtp1', at: [0.032, 0.0124, 0.0584], r: 0.0124, landmark: true, mirror: true },
   { name: 'padOut', parent: 'mtp5', at: [0.0617, 0.0096, 0.0448], r: 0.0094, landmark: true, mirror: true },
+  // each toe's NAIL GUIDE (`guide`: an orientation point, not a joint: no ball, bone or red dot): 1 cm over its tip, rolled
+  // OUTWARD about the vertical by the toe's own roll (degrees): the toes turn on their long axes, the outer ones the most (the
+  // little toe's nail faces largely outward). Carried by the tip, so it follows the toe through every turn.
+  ...[0, 5, 10, 20, 35].map((roll, i) => {
+    const tip = [0.027, 0.0071, 0.103, 0.042, 0.005, 0.099, 0.053, 0.005, 0.093, 0.063, 0.005, 0.084, 0.072, 0.005, 0.074].slice(3 * i, 3 * i + 3);
+    const a = (roll * Math.PI) / 180;
+    return { name: 'nail' + (i + 1), parent: 'toe' + (i + 1), at: [tip[0] + 0.01 * Math.sin(a), tip[1] + 0.01 * Math.cos(a), tip[2]], guide: true, landmark: true, mirror: true };
+  }),
 ];
 
 // RINGS (debug, purple): where one part of the body ends and the next begins, on a stretch that stays put when the joints move.
@@ -100,6 +111,11 @@ export const RINGS = [
   { name: 'legBorder', joint: 'ankle', toward: 'knee', above: ['malleolusIn', 'malleolusOut'], gap: 0.003, radius: 'cone', mirror: true },
 ];
 
+// A side with `bend` (degrees) is drawn CURVED INWARD instead of straight (like the toes' webbing): on screen, its two ends
+// moved round their circles by `bend` toward each other's side of the straight line's normal, so the tangents there lean inward
+// and meet at a point X on the inner side; the curve is the rational quadratic Bezier end, X, end with weight `round` (an exact
+// ellipse arc), tangent to both circles and inside the triangle. 0 degrees: the straight line.
+const LUMP_BEND = 20, LUMP_ROUND = 0.7;
 // SOLIDS (debug: their sides, blue): each the convex HULL of some joints' balls and rings.
 // - without `sides`: every edge of its OUTLINE on screen (the hull of its parts' images: the image of a convex hull is the hull of
 //   the images), wherever two parts are neighbors on it;
@@ -112,9 +128,14 @@ export const SOLIDS = [
   { name: 'shin', balls: ['knee', 'ankle'], mirror: true, sides: [{ a: 'knee', b: 'ankle', both: true }] },
   // the MALLEOLI on the ankle: each lump joined to the ankle's ball only (the leg's lumps on the talus' dome), both sides of
   // their outline
-  { name: 'malleoli', balls: ['ankle', 'malleolusIn', 'malleolusOut'], mirror: true, sides: [
-    { a: 'malleolusIn', b: 'ankle', both: true },
-    { a: 'malleolusOut', b: 'ankle', both: true }] },
+  // (each lump: one line up to the leg border ring's edge, one down to the heel's circle, together WRAPPING ROUND THE LUMP: of each
+  // pair's two sides on screen, the one with the OTHER partner's center deepest inside it (`outside`: a ball or ring; the ring line
+  // away from the heel, the heel line away from the ring), so the ring line leaves the lump's top and the heel line its bottom.
+  // 2026-12-02: a fixed 3D `away` (ankle to lump, carried by the shin) put the heel line over the lump's top once the foot flexed
+  // past about 40 degrees and the heel rose behind it; "away from the ankle" did the same. They replaced the two lines to the
+  // ankle, 2026-12-01. BENT inward like the webbing: `bend`)
+  { name: 'malleoli', balls: ['ankle', 'malleolusIn', 'malleolusOut'], mirror: true, sides: ['malleolusIn', 'malleolusOut'].flatMap((m) =>
+    [['legBorder', 'heel'], ['heel', 'legBorder']].map(([b, other]) => ({ a: m, b, outside: other, bend: LUMP_BEND, round: LUMP_ROUND }))) },
   // the foot: the heel's, the ankle's and the toes' knuckles' balls; drawn so far: heel - ankle (both sides of their
   // outline) and the foot's two sides (ankle - the little pad, outward; ankle - the big
   // toe's pad, inward)
@@ -143,31 +164,227 @@ export const SOLIDS = [
   }) },
 ];
 
-// OUTLINES (green, dashed): the lines the figure will be RENDERED with. RESTARTED (2026-11-30) from the toe tips; the earlier
-// attempt (toe sides, webs, edges past the end toes, a union of every blue pair, an arch) is in git history (after 93e3d7a), and
-// the renderer still reads its kinds (`along`, `web`, `chain`, `envelope`, `arch`).
-// { ball, from }: the arc of `ball`'s circle on screen that the outline joining it to `from`'s circle runs round (between the two
-// joining lines' ends, on the far side from `from`): its part not enclosed by the blue lines. Each toe tip's front, past its neck.
+// OUTLINES: the lines the figure will be RENDERED with. CLEARED (2026-12-01, the user: too many lines at once): no green dashed
+// line for now. Earlier kinds (in git history: toe tip arcs { ball, from }, toe sides { along, until }, { path }, webs, edges, a
+// union of every blue pair, an arch) are still read by the renderer.
+// What is left: the WEBBING between neighboring toes, drawn BLUE (a construction line like the solids' sides).
+// { along: [neck, knuckle], until: [neck, tip], draw: false }: the knuckle's two lines to the neck, each from the knuckle's circle to
+// where it crosses the toe's line on the same side of the screen (the neck's pinch); not drawn, only located for the webbing.
+// { between: [a, b], round }: the WEBBING between two neighboring toes: an ellipse arc joining the neck ends (the pinches) of
+// the knuckle - neck lines of knuckles a and b that face each other (of each knuckle's two, the one whose pinch is nearer the
+// other toe's neck), leaving each pinch along its line toward the knuckle and staying inside the triangle the two lines make
+// (none when they make none). `round`: the arc's weight (0 the straight line, 1 a parabola reaching halfway to the apex)
 const neckOf = (i) => (i === 1 ? 'ip' : 'pip') + i;
-// { along: [a, b], until: [c, d] }: BOTH blue lines joining a and b, each from its end on b's circle back to where it crosses the
-// blue line joining c and d on the same side of the screen (else to its end on a's circle): each toe's two sides, from the tip to
-// the neck's pinch, where they meet the knuckle's lines; and the knuckle - neck lines from the knuckle to that same pinch.
 const WEB_ROUND = 0.7;
-export const OUTLINES = [1, 2, 3, 4, 5].flatMap((i) => [
-  { ball: 'toe' + i, from: neckOf(i), mirror: true },
-  { along: [neckOf(i), 'toe' + i], until: ['mtp' + i, neckOf(i)], mirror: true },
-  // (and the knuckle's two lines to the neck, from the knuckle's circle to the same pinch: the toe's sides meet there)
-  { along: [neckOf(i), 'mtp' + i], until: [neckOf(i), 'toe' + i], mirror: true },
-  // { between: [a, b], round }: the WEBBING between two neighboring toes: an ellipse arc joining the neck ends (the pinches) of
-  // the knuckle - neck lines of knuckles a and b that face each other (of each knuckle's two, the one whose pinch is nearer the
-  // other toe's neck), leaving each pinch along its line toward the knuckle and staying inside the triangle the two lines make
-  // (none when they make none). `round`: the arc's weight (0 the straight line, 1 a parabola reaching halfway to the apex)
-  ...(i < 5 ? [{ between: ['mtp' + i, 'mtp' + (i + 1)], round: WEB_ROUND, mirror: true }] : [])]);
+// { crossCurve: [a, b], toward, round }: a curve (blue) between two balls joined by CROSSED lines (`cross: true`): from one crossed
+// line's end on a's circle, leaving along that line, to the OTHER crossed line's end on b's circle on the same side, arriving
+// along it: the rational quadratic Bezier with its apex at the lines' crossing (weight `round`), tangent to both circles there and
+// inside their triangle: it follows one line, then crosses over to the other. BOTH sides are drawn (two curves, back to back at the
+// crossing). The pads.
+export const OUTLINES = [{ crossCurve: ['padIn', 'padOut'], round: WEB_ROUND, mirror: true }, ...[1, 2, 3, 4, 5].flatMap((i) => [
+  { along: [neckOf(i), 'mtp' + i], until: [neckOf(i), 'toe' + i], draw: false, mirror: true },
+  ...(i < 5 ? [{ between: ['mtp' + i, 'mtp' + (i + 1)], round: WEB_ROUND, mirror: true }] : [])])];
+
+// SKIN: the figure's fill (figure.js SKIN): the union of these HULLS of balls and rings on screen (each the hull of its parts'
+// images), every one enclosed by blue lines: the triangles of balls joined pairwise by blue lines (heel - ankle - little pad, ankle -
+// both pads; not heel - big pad: the arch), the forefoot (pads + knuckles), each joined pair (the shin up to the leg border ring,
+// each lump with the ankle and the ring / the heel, each toe's knuckle - neck - tip), plus the WEBBING's regions (its curve closed through the two knuckles' centers).
+// The foot only: nothing above the leg border.
+export const SKIN_HULLS = [
+  // (BETWEEN THE PADS no hull spans them (their outer tangent is no blue line): the pads' own circles, the region between their
+  // two curves (`crossRegion`), and polygons through centers for the rear (ankle, pads) and the forefoot (pads, knuckles))
+  ['heel', 'ankle', 'padOut'], ['ankle', 'padIn'], ['ankle', 'padOut'], ['padIn'], ['padOut'], ['padIn', 'mtp1'], ['padOut', 'mtp5'],
+  // (each knuckle's own circle: a hull of the row had a back edge, mtp1 to mtp5 behind the knuckles, with no blue line)
+  ['mtp1'], ['mtp2'], ['mtp3'], ['mtp4'], ['mtp5'],
+  ['ankle', 'legBorder'], ['malleolusIn'], ['malleolusOut'],
+  ...[1, 2, 3, 4, 5].flatMap((i) => [['mtp' + i, neckOf(i)], [neckOf(i), 'toe' + i]]),
+].map((g) => ({ hull: g, mirror: true })).concat(
+  // (polygons through the parts' centers, inside the blue lines: the rear's triangle, the forefoot between pads and knuckles)
+  [['ankle', 'padIn', 'padOut'], ['padIn', 'mtp1', 'mtp2', 'mtp3', 'mtp4', 'mtp5', 'padOut']].map((g) => ({ poly: g, mirror: true })),
+  // (the region between the pads' two curves: rig OUTLINES crossCurve)
+  [{ crossRegion: ['padIn', 'padOut'], mirror: true }],
+  // (a BENT side's region: its curve, closed through its far ball's center, `via`'s center and its near ball's center: the lumps'
+  // curves to the ring and to the heel, closed through the ankle)
+  ['malleolusIn', 'malleolusOut'].flatMap((m) => ['legBorder', 'heel'].map((b) => ({ bend: [m, b], via: 'ankle', mirror: true }))));
+
+// NAILS (texture: optical-illusion lines on the skin, not 3D objects; Debug lines green, rendered as texture lines). Per toe the
+// VISIBLE nail only (the skin folds cover its root and sides: the proximal fold its base, the lateral folds its edges), from adult
+// proportions (a 1.75 m body: 1 cm = 0.0057 body heights): the big toe's about 1.5 cm long and 1.5 cm wide, the 2nd 0.8 x 0.9,
+// the 3rd 0.7 x 0.8, the 4th 0.6 x 0.7, the little toe's 0.45 x 0.5; each lies on its last bone only (the lesser toes': past
+// the dip joint), its FREE EDGE about 0.4 cm behind the skin's end, partway down the front of the tip.
+// - the FREE EDGE: on the tip ball, `tip` degrees forward of the top (35: the toe's end is about a radius ahead of the tip
+//   ball's center), across the toe from -`width` to +`width` degrees (the visible width: half-angle asin(half width / radius));
+//   drawn as a curve on screen (not a 3D curve) through the projected middle point: it ARCHES UP across the toe, nearly
+//   straight seen from above, an arch seen from the front;
+// - the two EDGES: straight lines with real 3D ends, from the nail's visible START (`length` body heights back along the toe
+//   from the free edge, on the cone from the neck ball to the tip ball) to the free edge's ends;
+// - the TOP: the TOE'S OWN up, toward its nail guide (RIG `nail1..5`, rolled outward per toe), square to the toe.
+// The nail's base is not drawn (the nail is the foot's color). Each part is drawn where its band (its width counted) lies
+// inside the toe's outline.
+// The edges and the free edge are RENDERED as TEXTURE LINES (`line`): bands of real width (`width` body heights, so they shrink
+// with distance like the skin they lie on), round-ended, in a darker skin tone (`color`), over the skin fill (not the Debug
+// lines). They appear only close enough: a line whose full width on screen is below TEXTURE_SHOW_PX is not drawn, from there to
+// TEXTURE_FULL_PX it GROWS from 0 to full width (illusionRender.js), so it fades in and out without popping.
+export const NAIL = { tip: 35, line: { width: 0.0006, color: '#c08a6c' } };
+// (length: body heights; width: the half-angle, degrees)
+const NAIL_SIZE = [{ length: 0.0086, width: 37 }, { length: 0.0046, width: 31 }, { length: 0.004, width: 30 }, { length: 0.0034, width: 28 }, { length: 0.0026, width: 21 }];
+export const NAILS = [1, 2, 3, 4, 5].map((i) => ({ toe: 'toe' + i, neck: neckOf(i), guide: 'nail' + i, ...NAIL_SIZE[i - 1], mirror: true }));
+
+// SHADING (2026-12-02; replaces cel shading, which needed an exact shade line per shape: costly and fragile for outlines that are
+// optical illusions). Per object (the rig), no shade line:
+// - the WHOLE COLOR follows how lit the object looks from the eye: level = (1 + V . L) / 2 (V toward the eye from the object, L
+//   toward the sun: the lit share of the visible side of a ball), the fill mixed from the shade tone (0) to the lit tone (1);
+// - a DARK FADE inside the outline on the side away from the light: as thick as `dark` (1 - V . L) / 2 body heights (none with the
+//   sun behind the eye, the most with it behind the object), shifted toward the light on screen by that much times sin(angle
+//   between V and L) (so it sits on the far side; all round when the sun is straight behind);
+// - a LIGHT FADE inside the outline on the side toward the light: `light` sin(angle) body heights thick (none with the sun behind
+//   the eye or behind the object, the most from the side);
+// real sizes: they shrink with distance like the object. EXEMPT edges: `exempt` hulls (balls and rings) are added to the outline
+// the fades are measured against, never drawn: the leg border ring's edge is no true edge (the leg will join there), so the shin
+// above it (border ring + knee) takes the fades off that edge.
+export const SHADING = { dark: 0.02, light: 0.012, exempt: [['legBorder', 'knee']] };
+
+// SKIN DETAIL BY SIZE ON SCREEN (2026-12-02, the user: the full foot is for close ups only; most feet are seen far or tiny). The
+// foot's length on screen (canvas px) sets its DETAIL d (smoothstep): 1 from SKIN_DETAIL.full up, 0 under SKIN_DETAIL.simple.
+// - d = 1: the full skin (SKIN_HULLS, webs, pads' and lumps' curves, nails);
+// - 0 < d < 1: the full skin MORPHING into the simple one, nothing popping (as the nails' lines grow by width, not by fading):
+//   with t = 1 - d, the lumps' bends turn by `bend` x d (straight at 0), and SKIN_GROW's pieces grow from inside the full skin
+//   (t = 0: a circle or a segment already in it) to the simple shape's (t = 1): each toe's knuckle with a ball sliding out to its
+//   tip (radius t x the tip's: the neck's dip fills), the gap between neighboring toes as the quad from the knuckles' centers to
+//   those two balls (the webbing grows up the toes to their tips), the pads as the big pad with a ball sliding to the small one
+//   (the waist between them fills);
+// - d = 0: the SIMPLE skin, SKIN_LOD's few hulls plus the lumps' straight regions: the morph's end up to the forefoot hull's convex
+//   chain over the toe tips (sub-pixel there); about 12 loops per foot instead of 36 and no webs, pads' curves or nails.
+// Debug on: always the full skin.
+export const SKIN_DETAIL = { full: 160, simple: 64, length: 0.143 };   // (canvas px of foot length; length: the foot's, body heights)
+export const SKIN_LOD = [['heel', 'ankle', 'padOut'], ['ankle', 'padIn', 'padOut'],
+  ['padIn', 'padOut', 'mtp1', 'mtp2', 'mtp3', 'mtp4', 'mtp5', ...[1, 2, 3, 4, 5].flatMap((i) => [neckOf(i), 'toe' + i])],
+  ['ankle', 'legBorder'], ['malleolusIn'], ['malleolusOut']];
+// MINIMAL (2026-12-02, the user: tiny feet still computed the lumps and the footprint's curves, barely a pixel wide; frame rate
+// before definition, so it starts EARLY): under SKIN_MINIMAL.minimal canvas px of foot length the foot is only TWO hulls: the
+// ankle with the leg border ring (as before) and a TRIANGLE of the ankle's ball, the heel's and the FORE: one ellipsoid standing
+// for the whole forefoot (pads, knuckles, necks, tips), its rounded front the toes' arch (placeRig `minimal.fore`: per side, the
+// box of those balls in the forefoot's own frame (forward: pads to tips, across: big toe's knuckle to the little one's), the
+// ellipsoid in it, its bottom on the ground). Between SKIN_MINIMAL.morph and .minimal the simple skin MORPHS into it (m from 0 to
+// 1, smoothstep): every simple ball slides to its target (`to`; the forefoot's to the fore) and turns into it (center and
+// semi-axes blended), so the lumps sink into the ankle and the forefoot hull shrinks to the fore; at m = 1 the simple hulls are
+// exactly the minimal ones (nothing pops).
+export const SKIN_MINIMAL = { morph: 60, minimal: 36,
+  fore: ['padIn', 'padOut', 'mtp1', 'mtp2', 'mtp3', 'mtp4', 'mtp5', ...[1, 2, 3, 4, 5].flatMap((i) => [neckOf(i), 'toe' + i])],
+  to: { malleolusIn: 'ankle', malleolusOut: 'ankle' }, hulls: [['heel', 'ankle', 'fore'], ['ankle', 'legBorder']], balls: ['ankle', 'heel'] };
+// SKIN_GROW: hulls of PARTS: a ball's name, { point: ball } (its center only), or { from, to, zero } (a ball sliding from `from`'s
+// center (t = 0) to `to`'s (t = 1), its radius from `from`'s to `to`'s, or from 0 with `zero`)
+export const SKIN_GROW = [['padIn', ...['padOut', 'mtp1', 'mtp2', 'mtp3', 'mtp4', 'mtp5', ...[1, 2, 3, 4, 5].flatMap((i) => [neckOf(i), 'toe' + i])]
+  .map((n) => ({ from: 'padIn', to: n, zero: true }))]];
+
+// PRECOMPUTED AT LOAD (`precomputeRig`, the loading screen; 2026-12-02): the members of the simple skin's hulls (SKIN_LOD) and of
+// the morphing hull (SKIN_GROW) that lie inside the 3D hull of the group's other members at EVERY pose: a part inside the hull of
+// the others in 3D projects inside the hull of their images from any eye in front of them (projection keeps convexity), so it never
+// reaches the outline and is left out of the group (PRUNED: per group, 'lod' / 'grow' + its index, the set of member names).
+// Poses: a grid over every turn's range (each at most PRUNE_STEP degrees apart; more than PRUNE_POSES combinations are sampled at
+// random, corners included); inside by PRUNE_MARGIN body heights over PRUNE_DIRS directions (both sides of the body; 2000 directions
+// are at most about 0.08 rad apart, so a support between them is off by at most about extent x 0.08^2 / 2, 0.0002 for the foot's
+// 0.06: inside the margin; same result as 6000, 0.4 s at load). A SKIN_GROW
+// group is pruned only when every part slides from one `from` that is itself a member (`zero`): the morph is then the t = 1 hull
+// shrunk toward that center (homothety), with `from` kept whole, so what is inside at t = 1 is inside at every t. Found: the simple
+// forefoot hull's middle knuckles (mtp2-4) and all five necks, 17 -> 9 members (the forefoot turns rigidly with the ankle): 11%
+// off a small foot's build. (Also per rig: `lodBalls`, the balls the simple skin uses: only those are projected on a simple foot, 7%.) Without the precompute nothing is left out (the same picture).
+const PRUNED = new Map(), PRUNE_STEP = 10, PRUNE_POSES = 200, PRUNE_DIRS = 2000, PRUNE_MARGIN = 0.0005;
+let prunedDone = false;
+export function precomputeRig() {
+  if (prunedDone) return PRUNED;
+  prunedDone = true;
+  const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
+  // the poses
+  const turns = [];
+  for (const j of RIG) for (const T of j.turns || []) turns.push({ joint: j.name, name: T.name, range: T.range });
+  const axes = turns.map((T) => { const n = Math.max(1, Math.ceil((T.range[1] - T.range[0]) / PRUNE_STEP)); return Array.from({ length: n + 1 }, (_, i) => T.range[0] + ((T.range[1] - T.range[0]) * i) / n); });
+  const count = axes.reduce((a, v) => a * v.length, 1);
+  let seed = 1;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  const combos = [];
+  if (count <= PRUNE_POSES) {
+    const rec = (i, cur) => { if (i === axes.length) { combos.push(cur.slice()); return; } for (const v of axes[i]) { cur.push(v); rec(i + 1, cur); cur.pop(); } };
+    rec(0, []);
+  } else {
+    for (let c = 0; c < 1 << Math.min(turns.length, 10); c++) combos.push(turns.map((T, i) => T.range[(c >> i) & 1]));
+    while (combos.length < PRUNE_POSES) combos.push(turns.map((T) => T.range[0] + rnd() * (T.range[1] - T.range[0])));
+  }
+  const dirs = [];
+  for (let k = 0; k < PRUNE_DIRS; k++) { const y = 1 - (2 * (k + 0.5)) / PRUNE_DIRS, r = Math.sqrt(1 - y * y), a = k * Math.PI * (3 - Math.sqrt(5)); dirs.push([r * Math.cos(a), y, r * Math.sin(a)]); }
+  // the groups (base names), each with its candidates (balls, not rings) still inside at every pose so far
+  const groups = [];
+  SKIN_LOD.forEach((g, gi) => { if (g.length >= 3 && g.every((n) => typeof n === 'string')) groups.push({ key: 'lod' + gi, names: g }); });
+  SKIN_GROW.forEach((g, gi) => {
+    const from = g.find((n) => typeof n === 'string'), slides = g.filter((n) => typeof n !== 'string');
+    if (!from || g.filter((n) => typeof n === 'string').length !== 1 || !slides.every((n) => n.from === from && n.zero)) return;
+    const names = [from, ...slides.map((n) => n.to)];
+    if (names.length >= 3) groups.push({ key: 'grow' + gi, names });
+  });
+  for (const G of groups) G.inside = new Set(G.names);
+  for (const vals of combos) {
+    const pose = {};
+    turns.forEach((T, i) => { (pose[T.joint] = pose[T.joint] || {})[T.name] = vals[i]; });
+    const r = placeRig({ height: 1, pose });
+    const parts = {};
+    for (const b of r.balls) parts[b.name] = b;
+    for (const g of r.rings || []) parts[g.name] = g;
+    const sup = (q, n) => {
+      const c = q.center, d = c.x * n[0] + c.y * n[1] + c.z * n[2];
+      if (q.u) return d + q.radius * Math.hypot(q.u.x * n[0] + q.u.y * n[1] + q.u.z * n[2], q.v.x * n[0] + q.v.y * n[1] + q.v.z * n[2]);
+      return d + q.radius;
+    };
+    for (const G of groups) for (const k of ['L', 'R']) {
+      const Q = G.names.map((n) => parts[n + k]);
+      if (Q.some((q) => !q)) { G.inside.clear(); continue; }
+      G.names.forEach((n, i) => {
+        if (!G.inside.has(n) || Q[i].u) { G.inside.delete(n); return; }
+        for (const d of dirs) {
+          const hi = sup(Q[i], d);
+          let mx = -Infinity;
+          for (let j = 0; j < Q.length; j++) if (j !== i) { const h = sup(Q[j], d); if (h > mx) mx = h; }
+          if (hi > mx - PRUNE_MARGIN) { G.inside.delete(n); return; }
+        }
+      });
+    }
+  }
+  // (one at a time: two members each inside the hull of the other and the rest may not both go; drop greedily and recheck is not
+  // needed when every dropped one is inside the hull of the KEPT ones: checked against the kept members only, at every pose)
+  for (const G of groups) if (G.inside.size) PRUNED.set(G.key, keptInside(G, combos, turns, dirs));
+  PRUNED.ms = (typeof performance !== 'undefined' ? performance.now() : 0) - t0;
+  return PRUNED;
+}
+// The members of G.inside that are inside the hull of the members NOT pruned, at every pose (each pruned member is tested against the
+// kept ones only, so dropping all of them together is safe)
+function keptInside(G, combos, turns, dirs) {
+  const kept = G.names.filter((n) => !G.inside.has(n)), out = new Set(G.inside);
+  for (const vals of combos) {
+    const pose = {};
+    turns.forEach((T, i) => { (pose[T.joint] = pose[T.joint] || {})[T.name] = vals[i]; });
+    const r = placeRig({ height: 1, pose });
+    const parts = {};
+    for (const b of r.balls) parts[b.name] = b;
+    for (const g of r.rings || []) parts[g.name] = g;
+    const sup = (q, n) => {
+      const c = q.center, d = c.x * n[0] + c.y * n[1] + c.z * n[2];
+      return q.u ? d + q.radius * Math.hypot(q.u.x * n[0] + q.u.y * n[1] + q.u.z * n[2], q.v.x * n[0] + q.v.y * n[1] + q.v.z * n[2]) : d + q.radius;
+    };
+    for (const k of ['L', 'R']) for (const n of [...out]) {
+      const q = parts[n + k], K = kept.map((m) => parts[m + k]);
+      for (const d of dirs) {
+        let mx = -Infinity;
+        for (const p of K) { const h = sup(p, d); if (h > mx) mx = h; }
+        if (sup(q, d) > mx - PRUNE_MARGIN) { out.delete(n); break; }
+      }
+    }
+  }
+  return out;
+}
 
 // The rig's joints in the world: { joints: { name: point }, bones: [[a, b]], rings: [...], balls: [...], solids: [...] } for a body `height` units tall standing at x, z
 // (the ground at y) facing yaw (its front along (cos yaw, sin yaw)). `pose`: { joint: { turn: degrees } } (both sides alike),
 // clamped to each turn's range.
-export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, rings = RINGS, solids = SOLIDS, outlines = OUTLINES, pose = {} }) {
+export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, rings = RINGS, solids = SOLIDS, outlines = OUTLINES, skin = SKIN_HULLS, nails = NAILS, shading = SHADING, pose = {} }) {
   const c = Math.cos(yaw), s = Math.sin(yaw), mirrored = new Set(rig.filter((j) => j.mirror).map((j) => j.name));
   // (left: the body's left, seen from its front; with the front along (c, s) in x, z, its left is (s, -c))
   const world = ([side, up, fwd]) => ({ x: x + (fwd * c + side * s) * height, y: y + up * height, z: z + (fwd * s - side * c) * height });
@@ -204,11 +421,12 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
       }
     }
   }
-  const joints = {}, bones = [];
+  const joints = {}, bones = [], guides = {};
   for (const j of rig) {
     const copies = j.mirror ? [['L', 1], ['R', -1]] : [['', 1]];
     for (const [k, sg] of copies) {
       const name = j.name + k, [side, up, fwd] = local[j.name];
+      if (j.guide) { guides[name] = world([side * sg, up, fwd]); continue; }   // (orientation points: not joints)
       joints[name] = world([side * sg, up, fwd]);
       if (j.parent && !j.landmark) bones.push([name, j.parent + (mirrored.has(j.parent) ? (k || 'L') : '')]);
     }
@@ -257,17 +475,20 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
     return { x: wx / l, y: wy / l, z: wz / l };
   };
   for (const S of solids) for (const k of S.mirror ? ['L', 'R'] : ['']) {
-    const sides = S.sides ? S.sides.map(({ a, b, away, cross, both }) => {
+    const sides = S.sides ? S.sides.map(({ a, b, away, cross, both, bend, round, outside }) => {
       if (cross || both) return { a: a + k, b: b + k, cross, both };
-      return { a: a + k, b: b + k, away: awayOf(away, k) };
+      if (outside) return { a: a + k, b: b + k, outside: outside + k, bend, round };
+      return { a: a + k, b: b + k, away: awayOf(away, k), bend, round };
     }) : null;
     solidsOut.push({ name: S.name + k, balls: S.balls.map((b) => b + k), rings: (S.rings || []).map((g) => g + k), sides });
   }
   const outs = [];   // (the outlines: { ball, from } or { along, until, away } with world names and the away vector)
   for (const O of outlines) for (const k of O.mirror ? ['L', 'R'] : ['']) {
-    if (O.between) outs.push({ between: O.between.map((n) => n + k), round: O.round });
-    else if (O.ball) outs.push({ ball: O.ball + k, from: O.from + k });
+    if (O.crossCurve) outs.push({ crossCurve: O.crossCurve.map((n) => n + k), round: O.round });
+    else if (O.between) outs.push({ between: O.between.map((n) => n + k), round: O.round });
+    else if (O.ball) outs.push({ ball: O.ball + k, from: [O.from].flat().map((n) => n + k), lines: !!O.lines });
     else if (O.web) outs.push({ web: O.web.map((n) => n + k), depth: O.depth, part: O.part && O.part.map((n) => n + k) });
+    else if (O.path) outs.push({ path: O.path.map((n) => n + k) });
     else if (O.chain) outs.push({ toe: O.toe + k, other: O.other + k, chain: O.chain.map((n) => n + k) });
     else if (O.arch) {
       const A = O.arch;
@@ -276,5 +497,55 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
     } else if (O.envelope) outs.push({ envelope: O.envelope.map((g) => (Array.isArray(g) ? g.map((n) => n + k) : g + k)), minus: O.minus.map((g) => g.map((n) => n + k)), webs: !!O.webs, joined: (O.joined || []).map((n) => n + k) });
     else if (O.along) outs.push({ along: O.along.map((n) => n + k), until: O.until.map((n) => n + k), away: O.away && awayOf(O.away, k), draw: O.draw !== false });
   }
-  return { joints, bones, rings: placed, balls, solids: solidsOut, outlines: outs };
+  const skinOut = skin.flatMap((S) => (S.mirror ? ['L', 'R'] : ['']).map((k) => (S.hull ? S.hull.map((n) => n + k) : S.poly ? { poly: S.poly.map((n) => n + k) } : S.crossRegion ? { crossRegion: S.crossRegion.map((n) => n + k) }
+    : { bend: S.bend.map((n) => n + k), via: S.via + k })));
+  const nailsOut = nails.flatMap((N) => (N.mirror ? ['L', 'R'] : ['']).map((k) => ({ toe: N.toe + k, neck: N.neck + k, guide: guides[N.guide + k], ...NAIL, length: N.length * height, width: N.width, line: NAIL.line && { width: NAIL.line.width * height, color: NAIL.line.color } })));
+  const shadingOut = shading && { dark: shading.dark * height, light: shading.light * height,
+    exempt: shading.exempt.flatMap((g) => ['L', 'R'].map((k) => g.map((n) => n + k))) };   // (the exempt hulls are per side)
+  // (pose: the ankle's turns as placed (clamped); yaw: the body's facing; both for the skin table's lookup)
+  const ank = rig.find((j) => j.name === 'ankle'), turnOf = (n) => { const T = ank && (ank.turns || []).find((t) => t.name === n); return T ? Math.max(T.range[0], Math.min(T.range[1], (pose.ankle && pose.ankle[n]) || 0)) : 0; };
+  const side = (g, k) => g.map((n) => (typeof n === 'string' ? n + k : n.point ? { point: n.point + k } : { from: n.from + k, to: n.to + k, zero: !!n.zero }));
+  // (the members precomputeRig found inside the others at every pose are left out: they never reach the outline)
+  const keep = (list, kind) => list.map((g, gi) => { const P = PRUNED.get(kind + gi); return P ? g.filter((n) => !P.has(typeof n === 'string' ? n : n.to || n.point)) : g; });
+  const lodG = keep(SKIN_LOD, 'lod'), growG = keep(SKIN_GROW, 'grow');
+  const skinLod = { L: lodG.map((g) => side(g, 'L')), R: lodG.map((g) => side(g, 'R')), grow: { L: growG.map((g) => side(g, 'L')), R: growG.map((g) => side(g, 'R')) }, ...SKIN_DETAIL };
+  // (lodBalls: every ball the simple skin uses, its hulls, the lumps' bent regions and the fades' exempt hulls: the renderer
+  // projects only these on a foot drawn simple)
+  const lodBalls = new Set([...skinLod.L, ...skinLod.R].flat().filter((n) => typeof n === 'string'));
+  for (const g of skinOut) if (g.bend) { g.bend.forEach((n) => lodBalls.add(n)); lodBalls.add(g.via); }
+  if (shadingOut) for (const g of shadingOut.exempt) g.forEach((n) => lodBalls.add(n));
+  // (MINIMAL: per side the fore ellipsoid { center, axes: [[unit, semi-axis] x 3] }, each simple ball's target, the hulls)
+  const ballBy = {};
+  for (const b of balls) ballBy[b.name] = b;
+  const minimal = { morph: SKIN_MINIMAL.morph, minimal: SKIN_MINIMAL.minimal, fore: {}, to: {}, hulls: {}, balls: {} };
+  for (const k of ['L', 'R']) {
+    const F = SKIN_MINIMAL.fore.map((n) => ballBy[n + k]).filter(Boolean);
+    if (!F.length) continue;
+    const mean = (L) => { const q = { x: 0, y: 0, z: 0 }; for (const b of L) { q.x += b.center.x / L.length; q.y += b.center.y / L.length; q.z += b.center.z / L.length; } return q; };
+    const sub3 = (a, b) => ({ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }), dot = (a, b) => a.x * b.x + a.y * b.y + a.z * b.z;
+    const unit = (a) => { const l = Math.hypot(a.x, a.y, a.z) || 1; return { x: a.x / l, y: a.y / l, z: a.z / l }; };
+    const pads = F.filter((b) => b.name.startsWith('pad')), tips = F.filter((b) => b.name.startsWith('toe'));
+    const f = unit(sub3(mean(tips), mean(pads)));
+    let sd = sub3(ballBy['mtp5' + k].center, ballBy['mtp1' + k].center);
+    sd = unit(sub3(sd, { x: f.x * dot(sd, f), y: f.y * dot(sd, f), z: f.z * dot(sd, f) }));
+    const up = { x: f.y * sd.z - f.z * sd.y, y: f.z * sd.x - f.x * sd.z, z: f.x * sd.y - f.y * sd.x };
+    const C0 = mean(F);
+    let c = { ...C0 };
+    const axes = [f, sd, up].map((u) => {
+      let lo = Infinity, hi = -Infinity;
+      for (const b of F) { const v = dot(sub3(b.center, C0), u); lo = Math.min(lo, v - b.radius); hi = Math.max(hi, v + b.radius); }
+      const mid = (lo + hi) / 2;
+      c = { x: c.x + u.x * mid, y: c.y + u.y * mid, z: c.z + u.z * mid };
+      return [u, (hi - lo) / 2];
+    });
+    minimal.fore[k] = { name: 'fore' + k, center: c, axes };
+    const to = {};
+    for (const n of SKIN_MINIMAL.fore) to[n + k] = 'fore' + k;
+    for (const n in SKIN_MINIMAL.to) to[n + k] = SKIN_MINIMAL.to[n] + k;
+    minimal.to[k] = to;
+    minimal.hulls[k] = SKIN_MINIMAL.hulls.map((g) => g.map((n) => n + k));
+    minimal.balls[k] = new Set([...SKIN_MINIMAL.balls.map((n) => n + k), ...(shadingOut ? shadingOut.exempt.flat().filter((n) => n.endsWith(k)) : [])]);
+  }
+  return { minimal, lodBalls, joints, bones, rings: placed, balls, solids: solidsOut, outlines: outs, skin: skinOut, skinLod, nails: nailsOut, shading: shadingOut,
+    pose: { flex: turnOf('flex'), tilt: turnOf('tilt') }, yaw, height };
 }

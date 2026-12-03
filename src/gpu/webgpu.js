@@ -6,7 +6,7 @@
 // PER-PIXEL GROUND SHADE (F.pixelGround): as webgl2.js (its COVER_FS has the description): the ground pieces' data and the shade
 // field as textures (textureLoad), the camera, field, movers and lamps in a second uniform block. Only the cover passes that write
 // color run it (fsCover); the stencil-only ones use fsPlain.
-import { createFramePlanner, rgbOf } from './plan.js';
+import { createFramePlanner, rgbOf, ATLAS } from './plan.js';
 import { skyParams } from '../illusion/sky.js';
 import { light, shadeOverlay } from '../illusion/light.js';
 import { DESIGN_WIDTH, DESIGN_HEIGHT } from '../config.js';
@@ -122,6 +122,21 @@ struct COut { @builtin(position) pos: vec4f, @location(0) rgba: vec4f, @location
 }
 @fragment fn fsPlain(i: COut) -> @location(0) vec4f { return i.rgba; }
 
+// the skins' FADES (plan.js, webgl2.js FADE_FS): the fade's color at alpha x (1 - its tile's blurred mask at the fragment moved back
+// by the fade's offset; map: tile texel = S p + o, design px p)
+@group(1) @binding(0) var atlasT: texture_2d<f32>;
+@group(1) @binding(1) var atlasS: sampler;
+struct AOut { @builtin(position) pos: vec4f, @location(0) rgba: vec4f, @location(1) @interpolate(flat) map: vec3f };
+@vertex fn vsFade(@location(0) pos: vec2f, @location(1) z: f32, @location(2) rgba: vec4f, @location(3) map: vec3f) -> AOut {
+  var o: AOut; o.pos = clip(pos, z * 0.5 + 0.5); o.rgba = rgba; o.map = map; return o;
+}
+@fragment fn fsFade(i: AOut) -> @location(0) vec4f {
+  let dp = (i.pos.xy - u.xf.yz) / u.xf.x;
+  let t = i.map.x * dp + i.map.yz;
+  let m = textureSampleLevel(atlasT, atlasS, t / ${ATLAS}.0, 0.0).r;
+  return vec4f(i.rgba.rgb, i.rgba.a * (1.0 - m));
+}
+
 struct KOut { @builtin(position) pos: vec4f, @location(0) ndc: vec2f };
 @vertex fn vsSky(@builtin(vertex_index) vi: u32) -> KOut {
   let q = array<vec2f, 6>(vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1), vec2f(-1, 1), vec2f(1, -1), vec2f(1, 1));
@@ -142,6 +157,38 @@ struct KOut { @builtin(position) pos: vec4f, @location(0) ndc: vec2f };
     col = mix(col, u.sunc.rgb, clamp(0.5 - dd * u.xf.x, 0.0, 1.0));
   }
   return vec4f(col, 1.0);
+}
+`;
+
+// The fades' ATLAS passes (plan.js): per tile a uniform slot (dynamic offset): xf (design px -> tile texels), the atlas size, the
+// blur's direction and sigma. MASK: clear the tile (color 0, stencil 0), the skin's / exempt hulls' winding, 1 where it is not 0.
+// BLUR: one Gaussian pass of the tile along dir.
+const ATLAS_SHADER = /* wgsl */ `
+struct T { xf: vec4f, size: vec2f, dir: vec2f, sigma: vec4f };
+@group(0) @binding(0) var<uniform> t: T;
+@group(0) @binding(1) var src: texture_2d<f32>;
+struct SOut { @builtin(position) pos: vec4f };
+@vertex fn vsMask(@location(0) pos: vec2f, @location(1) uvm: vec3f) -> SOut {
+  let p = vec2f(t.xf.x * pos.x + t.xf.y, t.xf.x * pos.y + t.xf.z);
+  var o: SOut; o.pos = vec4f(p.x / t.size.x * 2.0 - 1.0, 1.0 - p.y / t.size.y * 2.0, 0.5, 1.0); return o;
+}
+@vertex fn vsQuad(@builtin(vertex_index) vi: u32) -> SOut {
+  let q = array<vec2f, 6>(vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1), vec2f(-1, 1), vec2f(1, -1), vec2f(1, 1));
+  var o: SOut; o.pos = vec4f(q[vi], 0.5, 1.0); return o;
+}
+@fragment fn fsZero() -> @location(0) vec4f { return vec4f(0.0); }
+@fragment fn fsOne() -> @location(0) vec4f { return vec4f(1.0); }
+@fragment fn fsBlur(i: SOut) -> @location(0) vec4f {
+  let sg = t.sigma.x;
+  let r = i32(ceil(3.0 * sg));
+  let k = -0.5 / max(sg * sg, 1e-4);
+  var s = 0.0; var w = 0.0;
+  for (var j = -12; j <= 12; j++) {
+    if (j < -r || j > r) { continue; }
+    let g = exp(k * f32(j * j));
+    s += g * textureLoad(src, vec2i(i.pos.xy + t.dir * f32(j)), 0).r; w += g;
+  }
+  return vec4f(s / w, 0.0, 0.0, 1.0);
 }
 `;
 
@@ -238,6 +285,82 @@ export async function createWebGPU(canvas, { preserveDrawingBuffer = false } = {
     shadeAdd: pipe({ vs: 'vsCover', fs: 'fsPlain', vb: coverVB, depth: ['less', false], front: face('equal', 'invert'), read: 0xc0, write: 0x40,
       blend: { color: { srcFactor: 'constant', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' } } }),
   };
+  // FADES: the main pass' fade pipeline (group 1: the atlas, linear), and the atlas' own pipelines (r8unorm, one sample)
+  const fadeLayout = device.createBindGroupLayout({ entries: [
+    { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} }, { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} }] });
+  const fadeVB = [{ arrayStride: 40, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }, { shaderLocation: 1, offset: 8, format: 'float32' }, { shaderLocation: 2, offset: 12, format: 'float32x4' }, { shaderLocation: 3, offset: 28, format: 'float32x3' }] }];
+  const fadePipe = device.createRenderPipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [layout, fadeLayout] }),
+    vertex: { module, entryPoint: 'vsFade', buffers: fadeVB },
+    fragment: { module, entryPoint: 'fsFade', targets: [{ format, blend: { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' } } }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: DS, depthCompare: 'less', depthWriteEnabled: false, stencilFront: face('not-equal', 'zero', 'keep', 'zero'), stencilBack: face('not-equal', 'zero', 'keep', 'zero') },
+    multisample: { count: SAMPLES },
+  });
+  const amod = device.createShaderModule({ code: ATLAS_SHADER });
+  const atlasLayout = device.createBindGroupLayout({ entries: [
+    { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { hasDynamicOffset: true } },
+    { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: unf }] });
+  const aPl = device.createPipelineLayout({ bindGroupLayouts: [atlasLayout] });
+  const apipe = (vs, fs, vb, color, st, ds = true) => device.createRenderPipeline({
+    layout: aPl, vertex: { module: amod, entryPoint: vs, buffers: vb },
+    fragment: { module: amod, entryPoint: fs, targets: [{ format: 'r8unorm', writeMask: color ? GPUColorWrite.ALL : 0 }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: ds ? { format: DS, depthCompare: 'always', depthWriteEnabled: false, stencilFront: st, stencilBack: st.back || st } : undefined,
+  });
+  const AP = {
+    clear: apipe('vsQuad', 'fsZero', [], true, face('always', 'zero')),
+    winding: apipe('vsMask', 'fsZero', stencilVB, false, { ...face('always', 'increment-wrap'), back: face('always', 'decrement-wrap') }),
+    one: apipe('vsQuad', 'fsOne', [], true, face('not-equal', 'zero', 'keep', 'zero')),
+    blur: apipe('vsQuad', 'fsBlur', [], true, null, false),
+  };
+  const atlasTex = () => device.createTexture({ size: [ATLAS, ATLAS], format: 'r8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT });
+  let atlasA = null, atlasB = null, atlasDS = null, atlasU = null, atlasSlots = 0, aBindA = null, aBindB = null, fadeBind = null;
+  const SLOT = 256;   // (bytes per uniform slot: the dynamic offset's alignment)
+  const atlasPasses = (enc, masks) => {
+    if (!atlasA) {
+      atlasA = atlasTex(); atlasB = atlasTex();
+      atlasDS = device.createTexture({ size: [ATLAS, ATLAS], format: DS, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      fadeBind = device.createBindGroup({ layout: fadeLayout, entries: [{ binding: 0, resource: atlasA.createView() }, { binding: 1, resource: device.createSampler({ magFilter: 'linear', minFilter: 'linear' }) }] });
+    }
+    const n = masks.length * 3;
+    if (n > atlasSlots) {
+      if (atlasU) atlasU.destroy();
+      atlasSlots = Math.max(8, n * 2);
+      atlasU = device.createBuffer({ size: atlasSlots * SLOT, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      const bg = (tex) => device.createBindGroup({ layout: atlasLayout, entries: [{ binding: 0, resource: { buffer: atlasU, size: 48 } }, { binding: 1, resource: tex.createView() }] });
+      aBindA = bg(atlasB);   // (the mask pass and the first blur read nothing / A: bound to B and A as needed)
+      aBindB = bg(atlasA);
+    }
+    const data = new Float32Array((n * SLOT) / 4);
+    masks.forEach((M, i) => {
+      const o = (3 * i * SLOT) / 4;
+      data.set([M.xf[0], M.xf[1], M.xf[2], 0, ATLAS, ATLAS, 0, 0, 0], o);
+      data.set([0, 0, 0, 0, ATLAS, ATLAS, 1, 0, M.sigma], o + SLOT / 4);
+      data.set([0, 0, 0, 0, ATLAS, ATLAS, 0, 1, M.sigma], o + (2 * SLOT) / 4);
+    });
+    device.queue.writeBuffer(atlasU, 0, data);
+    const sc = (p, M) => p.setScissorRect(M.tile[0], M.tile[1], M.tile[2], M.tile[3]);
+    let p = enc.beginRenderPass({ colorAttachments: [{ view: atlasA.createView(), loadOp: 'load', storeOp: 'store' }],
+      depthStencilAttachment: { view: atlasDS.createView(), depthLoadOp: 'load', depthStoreOp: 'discard', stencilLoadOp: 'load', stencilStoreOp: 'store' } });
+    p.setVertexBuffer(0, sBuf);
+    masks.forEach((M, i) => {
+      sc(p, M); p.setBindGroup(0, aBindA, [3 * i * SLOT]); p.setStencilReference(0);
+      p.setPipeline(AP.clear); p.draw(6);
+      for (const r of [M.skin, M.exempt]) {
+        if (r[1] <= r[0]) continue;
+        p.setPipeline(AP.winding); p.draw(r[1] - r[0], 1, r[0]);
+        p.setPipeline(AP.one); p.draw(6);
+      }
+    });
+    p.end();
+    for (const [dst, bind, k] of [[atlasB, aBindB, 1], [atlasA, aBindA, 2]]) {   // (A -> B along x, B -> A along y)
+      p = enc.beginRenderPass({ colorAttachments: [{ view: dst.createView(), loadOp: 'load', storeOp: 'store' }] });
+      p.setPipeline(AP.blur);
+      masks.forEach((M, i) => { sc(p, M); p.setBindGroup(0, bind, [(3 * i + k) * SLOT]); p.draw(6); });
+      p.end();
+    }
+  };
   let msaa = null, ds = null, tw = 0, th = 0;
   const targets = (w, h) => {
     if (msaa && w === tw && h === th) return;
@@ -246,7 +369,7 @@ export async function createWebGPU(canvas, { preserveDrawingBuffer = false } = {
     msaa = device.createTexture({ size: [w, h], sampleCount: SAMPLES, format, usage: GPUTextureUsage.RENDER_ATTACHMENT });
     ds = device.createTexture({ size: [w, h], sampleCount: SAMPLES, format: DS, usage: GPUTextureUsage.RENDER_ATTACHMENT });
   };
-  let sBuf = null, cBuf = null;
+  let sBuf = null, cBuf = null, fBuf = null;
   const upload = (old, data) => {
     const bytes = Math.max(256, data.byteLength);
     let b = old;
@@ -254,7 +377,7 @@ export async function createWebGPU(canvas, { preserveDrawingBuffer = false } = {
     if (data.byteLength) device.queue.writeBuffer(b, 0, data.buffer, data.byteOffset, data.byteLength);
     return b;
   };
-  const planner = createFramePlanner();
+  const planner = createFramePlanner({ skins: true });
   const uni = new Float32Array(64);
 
   function render(F, { darkMode = false } = {}) {
@@ -273,10 +396,12 @@ export async function createWebGPU(canvas, { preserveDrawingBuffer = false } = {
     }
     device.queue.writeBuffer(ubuf, 0, uni);
     groundUniforms(F, plan.ground);
-    const { sSink, cSink } = plan;
+    const { sSink, cSink, fSink } = plan;
     sBuf = upload(sBuf, sSink.f.subarray(0, sSink.n * 5));
     cBuf = upload(cBuf, cSink.f.subarray(0, cSink.n * 8));
+    if (fSink.n) fBuf = upload(fBuf, fSink.f.subarray(0, fSink.n * 10));
     const enc = device.createCommandEncoder();
+    if (plan.masks.length) atlasPasses(enc, plan.masks);
     const bg = darkMode ? 0 : 1;
     const pass = enc.beginRenderPass({
       colorAttachments: [{ view: msaa.createView(), resolveTarget: ctx.getCurrentTexture().createView(), clearValue: { r: bg, g: bg, b: bg, a: 1 }, loadOp: 'clear', storeOp: 'discard' }],
@@ -287,13 +412,17 @@ export async function createWebGPU(canvas, { preserveDrawingBuffer = false } = {
     let vb = 's';
     const draw = (pl, r, ref = 0, buf = 'c') => {
       if (r[1] <= r[0]) return;
-      if (buf !== vb) { pass.setVertexBuffer(0, buf === 's' ? sBuf : cBuf); vb = buf; }
+      if (buf !== vb) { pass.setVertexBuffer(0, buf === 's' ? sBuf : buf === 'f' ? fBuf : cBuf); vb = buf; }
       pass.setPipeline(pl); pass.setStencilReference(ref);
       pass.draw(r[1] - r[0], 1, r[0]);
     };
     if (F.sky) { pass.setPipeline(P.sky); pass.draw(6); }
     draw(P.under, plan.under);
     for (const G of plan.fills) { draw(P.winding, G.tris, 0, 's'); draw(P.cover, G.boxes); }
+    if (plan.fades.length) {   // the skins' fades: the skin's winding, then the fade by its tile
+      pass.setBindGroup(1, fadeBind);
+      for (const G of plan.fades) { draw(P.winding, G.tris, 0, 's'); draw(fadePipe, G.boxes, 0, 'f'); }
+    }
     for (const G of plan.crescents) {   // (webgl2.js: the moved shape's winding as a flag, bit 7 = outside it)
       draw(P.winding, G.moved, 0, 's');
       draw(P.flagZero, G.movedBoxes, 0);

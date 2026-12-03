@@ -3,6 +3,45 @@
 // ground underlay. The backends only replay it with their own API.
 import { trianglesOf, beginFrame, Sink } from './tessellate.js';
 import { litOf, shadeOf, light } from '../illusion/light.js';
+import { skinParts, bandLoop } from '../illusion/illusionRender.js';
+import { skinFill } from '../config.js';
+
+// SKINS (the model scene's rigs, illusionRender.js `skeletons`): each is drawn in the frame's order by its depth, as any shape: its
+// fill (the union of its loops, nonzero: a FAN per loop), its texture bands, then its FADES. A fade is the color minus the outline
+// (the skin plus its exempt hulls) moved and blurred: per frame every fade's outline is drawn into a tile of one ATLAS (a mask, at a
+// scale where its blur is at most FADE_TILE_SIGMA texels), blurred there (two passes per tile), then each fade is one cover of the
+// skin's own stencil sampling its tile (shifted): no 2D canvas, a few draw calls per fade.
+export const gpuSkins = { on: true };   // (off: the skins are left to the 2D overlay, as before 2026-12-02; for comparisons)
+export const ATLAS = 2048;   // the atlas' size (texels, square)
+const FADE_TILE_SIGMA = 3;
+// a list of loops ([{x, y}, ...], design px) as fan triangles [x, y, 0, 0, 0] and their box
+function loopTris(loops) {
+  let n = 0;
+  for (const L of loops) if (L.length >= 3) n += (L.length - 2) * 3;
+  const t = new Float32Array(n * 5);
+  let o = 0, x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const L of loops) {
+    if (L.length < 3) continue;
+    const a = L[0];
+    for (let i = 1; i + 1 < L.length; i++) {
+      const b = L[i], c = L[i + 1];
+      t[o] = a.x; t[o + 1] = a.y; t[o + 5] = b.x; t[o + 6] = b.y; t[o + 10] = c.x; t[o + 11] = c.y;
+      o += 15;
+    }
+    for (const q of L) { if (q.x < x0) x0 = q.x; if (q.x > x1) x1 = q.x; if (q.y < y0) y0 = q.y; if (q.y > y1) y1 = q.y; }
+  }
+  return { tris: t, box: n ? [x0, y0, x1, y1] : [0, 0, 0, 0] };
+}
+
+// cached triangles (loopTris') under the 2D affine map M ({ a, b, c, d, e, f }): a new array, the box of the mapped box's corners
+function mapTris(src, M) {
+  const s = src.tris, t = new Float32Array(s.length), { a, b, c, d, e, f } = M;
+  for (let o = 0; o < s.length; o += 5) { const x = s[o], y = s[o + 1]; t[o] = a * x + c * y + e; t[o + 1] = b * x + d * y + f; }
+  const [x0, y0, x1, y1] = src.box;
+  let X0 = Infinity, Y0 = Infinity, X1 = -Infinity, Y1 = -Infinity;
+  for (const [x, y] of [[x0, y0], [x1, y0], [x0, y1], [x1, y1]]) { const X = a * x + c * y + e, Y = b * x + d * y + f; X0 = Math.min(X0, X); X1 = Math.max(X1, X); Y0 = Math.min(Y0, Y); Y1 = Math.max(Y1, Y); }
+  return { tris: t, box: [X0, Y0, X1, Y1] };
+}
 
 const rgbCache = new Map();
 // A CSS color (#rrggbb or rgb(a)(r, g, b, ...)) as 0-1 floats.
@@ -33,8 +72,8 @@ let BAND = new Uint8Array(256), L0 = new Int32Array(256), L1 = new Int32Array(25
 //   piece's opacity, `p.alpha`, 1 unless it fades).
 //   fills: [{ tris, boxes }], crescents: [{ shapes, moved, movedBoxes, boxes }], shadows: [{ hosts, shape, box, allBox }],
 //   each a [first, end) vertex range of its sink.
-export function createFramePlanner() {
-  const sSink = new Sink(5), cSink = new Sink(8);
+export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (skins: the backend draws the skins, fades included)
+  const sSink = new Sink(5), cSink = new Sink(8), fSink = new Sink(10);   // (fSink: fade boxes [x, y, z, r, g, b, a, S, ox, oy])
   // PER-PIXEL GROUND (F.pixelGround, webgl2.js): GDATA_STRIDE floats per ground piece this frame, its view ray's terms against its
   // patch's sheet curve (local coordinates, from the eye, in double precision here: h(t) = a2(D) t^2 + (gx Dx + gz Dz) t + h(eye)):
   // A, B, C (the curve's quadratic part), gx, gz (its slope at the eye), k0 (the eye's height over it), ex, ez (the eye in the
@@ -111,6 +150,14 @@ export function createFramePlanner() {
     for (let i = 0; i < 12; i += 2) { c[q] = P[i]; c[q + 1] = P[i + 1]; c[q + 2] = z; c[q + 3] = rgb[0]; c[q + 4] = rgb[1]; c[q + 5] = rgb[2]; c[q + 6] = a; c[q + 7] = gid; q += 8; }
     cSink.n += 6;
   };
+  const pushFade = (b, z, rgb, a, m) => {
+    fSink.reserve(6);
+    const c = fSink.f;
+    let q = fSink.n * 10;
+    const P = [b[0], b[1], b[2], b[1], b[0], b[3], b[0], b[3], b[2], b[1], b[2], b[3]];
+    for (let i = 0; i < 12; i += 2) { c[q] = P[i]; c[q + 1] = P[i + 1]; c[q + 2] = z; c[q + 3] = rgb[0]; c[q + 4] = rgb[1]; c[q + 5] = rgb[2]; c[q + 6] = a; c[q + 7] = m[0]; c[q + 8] = m[1]; c[q + 9] = m[2]; q += 10; }
+    fSink.n += 6;
+  };
   const boxOf = (T, M) => {   // a piece's screen box (+1 px for the antialiased edge)
     let x0 = T.box[0], y0 = T.box[1], x1 = T.box[2], y1 = T.box[3];
     if (M) {
@@ -176,7 +223,33 @@ export function createFramePlanner() {
     const pix = !!F.pixelGround;
     // entries in draw order: each piece's fill, then its crescents; a shadow right after its last host shape
     const entries = [];
+    // the skins, farthest first, each put before the first shape nearer than it
+    const skins = drawSkins && gpuSkins.on && skinFill.on && F.skeletons ? F.skeletons.filter((sk) => (sk.reuse ? sk.reuse.K.skin.length : sk.skin && sk.skin.length)).sort((a, b) => b.depth - a.depth) : [];
+    if (drawSkins && gpuSkins.on && skinFill.on) F.skinDrawn = true;   // (the overlay leaves them out)
+    let skinAt = 0;
+    const pushSkin = (sk) => {
+      const P = skinParts(sk, F.fit, true), R = sk.reuse;
+      // (a REUSED skin (illusionRender.js `r.kept`): its triangles built once per kept reference (`K.tris`), mapped by M)
+      let T, TX = null, XT = null;
+      if (R) {
+        const K = R.K;
+        if (!K.tris) {
+          K.tris = loopTris(K.skin);
+          K.texTris = K.textures.filter((t) => t.pts.length >= 2).map((t) => loopTris([bandLoop(t.pts, t.widths)]));
+          K.exTris = K.exempt.length ? loopTris(K.exempt) : null;
+        }
+        T = mapTris(K.tris, R.M); TX = K.texTris.map((t) => mapTris(t, R.M));
+        XT = P.fades.length && K.exTris ? mapTris(K.exTris, R.M) : null;
+      } else T = loopTris(sk.skin);
+      entries.push({ kind: 0, p: { fill: P.color }, T, gid: -1 });
+      P.textures.forEach(({ loop, color }, i) => entries.push({ kind: 0, p: { fill: color }, T: TX ? TX[i] : loopTris([loop]), gid: -1 }));
+      if (P.fades.length) {
+        const X = R ? XT : P.exempt.length ? loopTris(P.exempt) : null;
+        for (const f of P.fades) entries.push({ kind: 3, T, X, f });
+      }
+    };
     F.shapes.forEach((s, si) => {
+      while (skinAt < skins.length && s.depth !== undefined && s.depth < skins[skinAt].depth) pushSkin(skins[skinAt++]);
       if (s.pieces && s.pieces.length) {
         for (const p of s.pieces) {
           entries.push({ kind: 0, p, gid: pix && s.o.kind === 'patch' ? groundId(s, p) : -1 });
@@ -187,10 +260,11 @@ export function createFramePlanner() {
       }
       for (const sh of F.shadows) if (sh.last === si) entries.push({ kind: 2, sh });
     });
+    while (skinAt < skins.length) pushSkin(skins[skinAt++]);
     const N = entries.length, zOf = (k) => 1 - (2 * (k + 1)) / (N + 2);
     // groups of disjoint boxes (fills and crescents apart), first fit on a grid
     const view = F.view, gx = Math.max(1, Math.ceil((view.x1 - view.x0) / CELL)), gy = Math.max(1, Math.ceil((view.y1 - view.y0) / CELL));
-    const fillOcc = [], cresOcc = [], fillGroups = [], cresGroups = [], shadowList = [];
+    const fillOcc = [], cresOcc = [], fillGroups = [], cresGroups = [], shadowList = [], fadeOcc = [], fadeGroups = [], fadeList = [];
     // a TRANSLUCENT entry (p.alpha < 1) blends over what is drawn before it, so it goes into a group after every group holding an
     // overlapping cell (everything behind it in the draw order that it overlaps is then drawn first; anything nearer that lands in
     // an earlier group wins by depth). Opaque entries: plain first fit (depth orders them).
@@ -216,7 +290,8 @@ export function createFramePlanner() {
     for (let k = 0; k < N; k++) {
       const E = entries[k];
       if (E.kind === 2) { shadowList.push(k); continue; }
-      E.T = triOf(E.p);
+      if (E.kind === 3) { E.box = boxOf(E.T, null); fadeList.push(k); place(fadeOcc, fadeGroups, E.box, k, true); continue; }
+      if (!E.T) E.T = triOf(E.p);
       E.box = boxOf(E.T, E.p.M);
       if (E.kind === 0) place(fillOcc, fillGroups, E.box, k, E.p.alpha !== undefined && E.p.alpha < 1);
       else {
@@ -228,7 +303,7 @@ export function createFramePlanner() {
         place(cresOcc, cresGroups, unionBox(E.box, E.mbox), k);
       }
     }
-    sSink.clear(); cSink.clear();
+    sSink.clear(); cSink.clear(); fSink.clear();
     const range = (sink, f) => { const a = sink.n; f(); return [a, sink.n]; };
     const fills = fillGroups.map((list) => {
       const G = {};
@@ -242,6 +317,42 @@ export function createFramePlanner() {
       G.moved = range(sSink, () => { for (const k of list) { const E = entries[k]; if (E.c.self !== false) pushTris(E.T.tris, E.p.M, E.c.dx, E.c.dy); if (E.c.also) for (const a of E.c.also) pushTris(a.T.tris, a.p.M, a.dx, a.dy); } });
       G.movedBoxes = range(cSink, () => { for (const k of list) { const E = entries[k]; pushBox(unionBox(E.box, E.mbox), 0, BLACK); } });
       G.boxes = range(cSink, () => { for (const k of list) pushBox(entries[k].box, zOf(k), rgbOf(entries[k].c.color)); });
+      return G;
+    });
+    // FADES: each one's tile in the atlas (its padded box at scale sc = min(1, FADE_TILE_SIGMA / sigma) of device px; shelves, all
+    // scaled down together if they don't fit), the mask's stencil triangles (skin, exempt), and its cover boxes with the map from
+    // design px to its tile, shifted by the fade's offset: tile = S design + o
+    const fit = F.fit, tiles = [];
+    for (const k of fadeList) {
+      const E = entries[k], f = E.f;
+      const pad = (3 * f.sigma + Math.abs(f.dx) + Math.abs(f.dy) + 2) / fit;   // (design px)
+      const b = E.T.box, x0 = Math.max(b[0] - pad, view.x0 - pad), y0 = Math.max(b[1] - pad, view.y0 - pad);
+      const x1 = Math.min(b[2] + pad, view.x1 + pad), y1 = Math.min(b[3] + pad, view.y1 + pad);
+      tiles.push({ E, k, x0, y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0), sc: Math.min(1, FADE_TILE_SIGMA / Math.max(f.sigma, 1e-6)) });
+    }
+    for (let shrink = 1; tiles.length; shrink *= 0.75) {   // (shelf packing, 2 texels apart)
+      let x = 0, y = 0, row = 0, ok = true;
+      for (const t of tiles) {
+        const S = t.sc * shrink * fit, tw = Math.ceil(t.w * S) + 2, th = Math.ceil(t.h * S) + 2;
+        if (x + tw > ATLAS) { x = 0; y += row + 2; row = 0; }
+        if (tw > ATLAS || y + th > ATLAS) { ok = false; break; }
+        t.S = S; t.tx = x; t.ty = y; t.tw = tw; t.th = th; t.sigmaT = t.E.f.sigma * t.sc * shrink;
+        x += tw + 2; row = Math.max(row, th);
+      }
+      if (ok) break;
+    }
+    const masks = tiles.map((t) => {
+      const M = { tile: [t.tx, t.ty, t.tw, t.th], xf: [t.S, t.tx + 1 - t.S * t.x0, t.ty + 1 - t.S * t.y0], sigma: t.sigmaT };
+      M.skin = range(sSink, () => pushTris(t.E.T.tris, null));
+      M.exempt = range(sSink, () => { if (t.E.X) pushTris(t.E.X.tris, null); });
+      const f = t.E.f, ddx = f.dx / fit, ddy = f.dy / fit;   // (the sample point: the fragment moved back by the offset)
+      t.E.map = [t.S, M.xf[1] - t.S * ddx, M.xf[2] - t.S * ddy];
+      return M;
+    });
+    const fades = fadeGroups.map((list) => {
+      const G = {};
+      G.tris = range(sSink, () => { for (const k of list) pushTris(entries[k].T.tris, null); });
+      G.boxes = range(fSink, () => { for (const k of list) { const E = entries[k]; if (E.map) pushFade(E.box, zOf(k), rgbOf(E.f.color), E.f.alpha, E.map); } });
       return G;
     });
     // GROUND UNDERLAY: a band UNDER_PX canvas px wide along each ground piece's inner sides (not its contour, ci 4) in its color, at
@@ -329,7 +440,7 @@ export function createFramePlanner() {
       G.allBox = range(cSink, () => pushBox(unionBox(hb, sb), 0, BLACK));
       shadows.push(G);
     }
-    return { sSink, cSink, fills, crescents, shadows, under, entries: N, ground: { data: gdata, n: gn } };
+    return { sSink, cSink, fSink, fills, crescents, shadows, under, masks, fades, entries: N, ground: { data: gdata, n: gn } };
   }
   return { plan };
 }
