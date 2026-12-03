@@ -1897,11 +1897,19 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
     for (const S of r.solids || []) {
       if (S.sides) {   // (its named pairs: the side of their own outline facing `away`)
         for (const { a, b, away, cross, both, bend, round, outside } of S.sides) {
-          if (!debug.on && (!bend || !need('bend', [a, b]))) continue;   // (DEBUG ONLY: the blue lines; a BENT side shapes the skin: built while its region is needed)
+          // (DEBUG ONLY: the blue lines; a BENT side shapes the skin: built while its region is needed; the leg's bent sides, which no
+          // skin region uses yet, are debug only)
+          if (!debug.on && (!bend || !need('bend', [a, b]) || !(r.skinBends || (r.skinBends = new Set((r.skin || []).filter((g) => g.bend).map((g) => g.bend.join('|'))))).has(a + '|' + b))) continue;
           const A = imOf(a, b), B = imOf(b, a);
           if (!A || !B) continue;
           if (cross) { for (const E of innerTangents(A, B)) sides.push([E.p, E.q, S.name, a, b]); continue; }
-          if (both) { for (const E of hullSides([A, B])) sides.push([E.p, E.q, S.name, a, b]); continue; }
+          if (both) {   // (with `bend`: each of the two sides bent inward, as one picked side is below; the leg's calf)
+            for (const E of hullSides([A, B])) {
+              if (bend) { const pts = bentSide(A, B, E, bend * detailOf[a.slice(-1)], round); pts.tag = a + '|' + b; bends.push(pts); }
+              else sides.push([E.p, E.q, S.name, a, b]);
+            }
+            continue;
+          }
           let best = null;
           if (outside) {   // (the side with `outside`'s center deepest inside it: n . (C - p) the least)
             // (its image's center; without one (crossing the eye's plane) its own 3D center projected, a ball's, a ring's or a joint)

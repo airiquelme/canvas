@@ -21,7 +21,15 @@ export const RIG = [
   { name: 'fingertip', parent: 'knuckles', at: [0.175, 0.385, 0.015], mirror: true },
   { name: 'thumb', parent: 'wrist', at: [0.165, 0.45, 0.04], mirror: true },
   { name: 'hip', parent: 'pelvis', at: [0.05, 0.53, 0], mirror: true },
-  { name: 'knee', parent: 'hip', at: [0.04, 0.285, 0.006], r: 0.028, mirror: true },   // (r: a PLACEHOLDER, the knee about 10 cm wide)
+  // THE LEG (2026-12-02, STYLIZED, debug lines only so far: the user, a detailed knee and two-headed calf were too complex). The
+  // KNEE keeps its PLACEHOLDER ball (about 10 cm across) and BENDS: its FLEX (+ bends it, the shin swinging back; 5 degrees of
+  // hyperextension) about the side-to-side axis through its center; everything under it (the calf, the ankle, the foot) turns with
+  // it.
+  { name: 'knee', parent: 'hip', at: [0.04, 0.285, 0.006], r: 0.028, mirror: true, turns: [
+    { name: 'flex', at: 'knee', dir: [1, 0, 0], range: [-5, 140] }] },
+  // the CALF: ONE ball at the back of the shin's upper third, a little toward the inside (the real calf bulges more and lower on the
+  // inner side), about 9 cm across: smaller than the knee, so the leg narrows under the knee and swells again behind
+  { name: 'calf', parent: 'knee', at: [0.036, 0.205, -0.014], r: 0.026, landmark: true, mirror: true },
   // the ANKLE: the talus, the foot's top bone, held in the fork of the shin's two bones; its center on the hinge's axis (the talus'
   // dome, about 2 cm radius in side view). Its BALL is the ankle's SKIN (2026-12-02; was the dome itself, r 0.0115, 4 cm across:
   // the back of the ankle sat about 2 cm behind its center, so the heel's back line leaned 40 degrees forward and the heel stuck
@@ -115,7 +123,7 @@ export const RINGS = [
 // moved round their circles by `bend` toward each other's side of the straight line's normal, so the tangents there lean inward
 // and meet at a point X on the inner side; the curve is the rational quadratic Bezier end, X, end with weight `round` (an exact
 // ellipse arc), tangent to both circles and inside the triangle. 0 degrees: the straight line.
-const LUMP_BEND = 20, LUMP_ROUND = 0.7;
+const LUMP_BEND = 20, LUMP_ROUND = 0.7, CALF_BEND = 20;
 // SOLIDS (debug: their sides, blue): each the convex HULL of some joints' balls and rings.
 // - without `sides`: every edge of its OUTLINE on screen (the hull of its parts' images: the image of a convex hull is the hull of
 //   the images), wherever two parts are neighbors on it;
@@ -125,7 +133,13 @@ const LUMP_BEND = 20, LUMP_ROUND = 0.7;
 //   the body; it changes over only seen straight along it). { a, b, both: true }: BOTH sides of the pair's outline, always.
 export const SOLIDS = [
   // the SHIN (temporary): the knee's placeholder ball joined to the ankle's, both sides
-  { name: 'shin', balls: ['knee', 'ankle'], mirror: true, sides: [{ a: 'knee', b: 'ankle', both: true }] },
+  // THE LEG (stylized, debug lines): the knee to the calf, both sides (the swell under the back of the knee); the calf to the leg
+  // border, both sides BENT inward (the taper into the Achilles: `both` with `bend`); the knee to the leg border, both sides (the
+  // shin's straight front seen from the side)
+  { name: 'shin', balls: ['knee', 'calf', 'ankle'], rings: ['legBorder'], mirror: true, sides: [
+    { a: 'knee', b: 'calf', both: true },
+    { a: 'calf', b: 'legBorder', both: true, bend: CALF_BEND, round: LUMP_ROUND },
+    { a: 'knee', b: 'legBorder', both: true }] },
   // the MALLEOLI on the ankle: each lump joined to the ankle's ball only (the leg's lumps on the talus' dome), both sides of
   // their outline
   // (each lump: one line up to the leg border ring's edge, one down to the heel's circle, together WRAPPING ROUND THE LUMP: of each
@@ -296,8 +310,17 @@ export function precomputeRig() {
   prunedDone = true;
   const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
   // the poses
+  // (only the turns that move some of a group's members and not all: a turn carrying them all (the knee's, for the forefoot) moves
+  // the group rigidly and changes nothing inside it)
+  const kidsOf = {};
+  for (const j of RIG) if (j.parent) (kidsOf[j.parent] = kidsOf[j.parent] || []).push(j.name);
+  const under = (n) => (kidsOf[n] || []).flatMap((k) => [k, ...under(k)]);
+  const memberNames = [...SKIN_LOD, ...SKIN_GROW.map((g) => g.map((n) => (typeof n === 'string' ? n : n.to)))].filter((g) => g.length >= 3);   // (the groups pruned)
   const turns = [];
-  for (const j of RIG) for (const T of j.turns || []) turns.push({ joint: j.name, name: T.name, range: T.range });
+  for (const j of RIG) for (const T of j.turns || []) {
+    const B = new Set(under(j.name));
+    if (memberNames.some((g) => { const k = g.filter((n) => B.has(n)).length; return k > 0 && k < g.length; })) turns.push({ joint: j.name, name: T.name, range: T.range });
+  }
   const axes = turns.map((T) => { const n = Math.max(1, Math.ceil((T.range[1] - T.range[0]) / PRUNE_STEP)); return Array.from({ length: n + 1 }, (_, i) => T.range[0] + ((T.range[1] - T.range[0]) * i) / n); });
   const count = axes.reduce((a, v) => a * v.length, 1);
   let seed = 1;
@@ -405,7 +428,12 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
   const kids = {};
   for (const j of rig) if (j.parent) (kids[j.parent] = kids[j.parent] || []).push(j.name);
   const below = (n) => (kids[n] || []).flatMap((k) => [k, ...below(k)]);
-  for (const j of rig) if (j.turns && pose[j.name]) {
+  // (DEEPEST FIRST: a turn's axis (`dir`, `at`) is given in the rest pose, so the ankle turns the foot before the knee turns the
+  // whole lower leg, ankle and foot as they are; the rig lists parents before children, so in reverse. A landmark with `share`
+  // takes that fraction of its parent's turns: the kneecap rides round the femur's end at about half the knee's bend)
+  const shareOf = {};
+  for (const j of rig) if (j.share !== undefined) shareOf[j.name] = { of: j.parent, k: j.share };
+  for (const j of [...rig].reverse()) if (j.turns && pose[j.name]) {
     const moving = below(j.name);
     for (const T of [...j.turns].reverse()) {
       const deg = Math.max(T.range[0], Math.min(T.range[1], pose[j.name][T.name] || 0));
@@ -413,8 +441,9 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
       let P, D;
       if (T.through) { P = local[T.through[0]]; const Q = local[T.through[1]]; D = [Q[0] - P[0], Q[1] - P[1], Q[2] - P[2]]; }
       else { P = local[T.at]; D = T.dir; }
-      const l = Math.hypot(...D), k = D.map((q) => q / l), th = (deg * Math.PI) / 180, c = Math.cos(th), sn = Math.sin(th);
+      const l = Math.hypot(...D), k = D.map((q) => q / l), th0 = (deg * Math.PI) / 180;
       for (const n of moving) {   // (Rodrigues: v cos + (k x v) sin + k (k . v)(1 - cos), v from P)
+        const sh = shareOf[n], th = sh && sh.of === j.name ? th0 * sh.k : th0, c = Math.cos(th), sn = Math.sin(th);
         const v = local[n].map((q, i) => q - P[i]), kv = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
         const kx = [k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2], k[0] * v[1] - k[1] * v[0]];
         local[n] = v.map((q, i) => P[i] + q * c + kx[i] * sn + k[i] * kv * (1 - c));
@@ -476,7 +505,7 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
   };
   for (const S of solids) for (const k of S.mirror ? ['L', 'R'] : ['']) {
     const sides = S.sides ? S.sides.map(({ a, b, away, cross, both, bend, round, outside }) => {
-      if (cross || both) return { a: a + k, b: b + k, cross, both };
+      if (cross || both) return { a: a + k, b: b + k, cross, both, bend, round };
       if (outside) return { a: a + k, b: b + k, outside: outside + k, bend, round };
       return { a: a + k, b: b + k, away: awayOf(away, k), bend, round };
     }) : null;

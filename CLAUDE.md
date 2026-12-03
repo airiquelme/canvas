@@ -107,6 +107,17 @@ skin morphs into it (each ball slid and turned into its target, `minOf`), nothin
 the switch bisected, 0.30 px^2 mean, 1.2 worst). Build (Node, 16 rigs, random views, no reuse): 0.44 -> 0.17 ms per rig, 20 -> 4
 loops per rig; the morph band costs about 15% more than the simple skin.
 
+## The leg (model scene, 2026-12-02: STYLIZED, DEBUG LINES ONLY, no fill yet; rig.js)
+The user: a detailed knee (condyles, kneecap, tendon, hamstrings, two knee rings) and a two-headed calf were too complex: stylized
+instead, starting with the calves only. The knee keeps its placeholder ball and BENDS (flex -5..140, slider; about the side axis
+through its center); the CALF is ONE ball (r 0.026, about 9 cm) at the back of the shin's upper third, a little inward, carried by
+the knee. Lines (SOLIDS `shin`): knee - calf both sides, calf - leg border both sides BENT inward (`both` + `bend`: each side bent,
+the Achilles taper), knee - leg border both sides (the shin's front). Kept from the detailed try: turns run DEEPEST FIRST (rest-
+pose axes: the ankle turns the foot, then the knee the lower leg); `share` on a landmark takes that fraction of its parent's turns
+(unused now); precomputeRig ignores turns that move a pruned group rigidly (the knee's: 0.43 s). The leg's bent sides are debug
+only (`r.skinBends`). For the fill to come: the calf crosses the plane through the knee halving the bend from 117 degrees (2.9 cm
+at 140): cap the bend or slide the calf then.
+
 ## Model scene (`?scene=model`, 2026-11-29)
 RULE (the user, 2026-11-30): the RED skeleton keeps relative distances so what goes over it stays consistent; every purple ball /
 ring and blue line is the SKIN's outline (the final look), never a bone's size. A fresh start for building figures with ONE streamlined technique (the meadow's figure, figure.js, mixes several: eggs, ovoids,
