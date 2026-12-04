@@ -27,7 +27,7 @@ import { buildFigure, buildStaticFigure, BONES, SKIN } from './figure.js';
 import { markSides, polylineSides, shownSamples, sampleOutline, curveRuns, MARK_COLOR } from './marks.js';
 import { player } from '../core/flyCamera.js';
 import { placeRig, precomputeRig } from '../model/rig.js';
-import { projectedCircleEllipse, ellipseSupport, ellipsePoint, ellipseParam } from '../core/geometry.js';
+import { projectedCircleEllipse, ellipseSupport, ellipsePoint, ellipseParam, bentSide } from '../core/geometry.js';
 let frameSway = null;   // this frame's wind field (buildIllusionFrame), or null
 
 // One color per side (capsule: end arc 2, line, end arc 1, line), distinct from every fill.
@@ -257,34 +257,6 @@ export function bandLoop(pts, widths) {
     return out;
   };
   return [...L, ...cap(pts.length - 1, 1), ...Rt.reverse(), ...cap(0, -1)];
-}
-// A BENT side (rig.js `bend`): the straight joining line E of ellipses A and B (normal angle E.t, outward) curved inward. Each end
-// moved round its own ellipse by `bend` degrees, A's normal turned toward B's side, B's toward A's, so the two tangents there lean
-// in and meet at X on the inner side of the line; the curve is the rational quadratic Bezier (end A, X, end B) with weight `round`,
-// an exact ellipse arc tangent to both ellipses and inside their triangle. When the tangents don't meet ahead of both ends: the
-// straight line. Sampled (32 steps), from A to B.
-function bentSide(A, B, E, bend, round = 0.7) {
-  // (u: along the straight line, A's end to B's (not center to center: with very different radii that leans off the line and
-  // the turned tangents could miss each other))
-  const P0 = E.i === 0 ? E.p : E.q, Q0 = E.i === 0 ? E.q : E.p;
-  const n = { x: Math.cos(E.t), y: Math.sin(E.t) }, ux = Q0.x - P0.x, uy = Q0.y - P0.y;
-  // (a SHORT line, the circles nearly touching on screen: the turn is cut so neither end moves round its circle by more than a
-  // quarter of the line's length (else the turned tangents miss each other); continuous, so the bend fades instead of popping)
-  const L = Math.hypot(ux, uy), rr = Math.max(Math.hypot(P0.x - A.center.x, P0.y - A.center.y), Math.hypot(Q0.x - B.center.x, Q0.y - B.center.y), 1e-9);
-  const e = Math.min((bend * Math.PI) / 180, Math.asin(Math.min(1, (0.25 * L) / rr)));
-  const sg = -n.y * ux + n.x * uy >= 0 ? 1 : -1, tA = E.t + sg * e, tB = E.t - sg * e;
-  const PA = ellipsePoint(A, tA), PB = ellipsePoint(B, tB);
-  const tan = (t, sgn) => { let d = { x: -Math.sin(t), y: Math.cos(t) }; if ((d.x * ux + d.y * uy) * sgn < 0) d = { x: -d.x, y: -d.y }; return d; };
-  const dA = tan(tA, 1), dB = tan(tB, -1), den = dA.x * dB.y - dA.y * dB.x;
-  const wx = PB.x - PA.x, wy = PB.y - PA.y, s = (wx * dB.y - wy * dB.x) / den, r = (wx * dA.y - wy * dA.x) / den;
-  const straight = [P0, Q0];
-  if (!(Math.abs(den) > 1e-12) || !(s > 0) || !(r > 0)) return straight;
-  const X = { x: PA.x + s * dA.x, y: PA.y + s * dA.y }, pts = [];
-  for (let k = 0; k <= 32; k++) {
-    const t = k / 32, a = (1 - t) * (1 - t), b = 2 * round * t * (1 - t), c = t * t, d = a + b + c;
-    pts.push({ x: (a * PA.x + b * X.x + c * PB.x) / d, y: (a * PA.y + b * X.y + c * PB.y) / d });
-  }
-  return pts;
 }
 // The INNER common tangents of two screen ellipses (the two lines crossing between them): [{ p, q }], p on A, q on B; none when
 // they overlap. A line with normal angle t has A on its side up to it (support h_A(t)) and B beyond it (B's support toward -n is
@@ -1753,7 +1725,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
         if (e) ims[b.name] = e;
         continue;
       }
-      const e = imgOf(b.center, [[X, b.radius], [Y, b.radius], [Z, b.radius]]);
+      const e = imgOf(b.center, b.axes || [[X, b.radius], [Y, b.radius], [Z, b.radius]]);   // (axes: a squashed ball, rig.js CLEAR)
       if (e) ims[b.name] = e;
     }
     for (const sd of ['L', 'R']) if (minOf[sd] >= 1) {
@@ -1818,6 +1790,36 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       const R = A.radius + (B.radius - A.radius) * t;
       const e = ellipsoidImage(projector, c, [[X, R], [Y, R], [Z, R]]);
       return e ? { center: { x: e.x, y: e.y }, a: e.a, b: e.b, angle: e.angle } : null;
+    };
+    // A SWEEP's outline (rig.js `sweep`: rings, the first and last the end rings): the outline of the hull of their images where an
+    // IN-BETWEEN ring makes it (the largest support at each normal angle; ties go to the earlier ring, so coinciding rings show
+    // nothing), each run as a polyline from the end ring's point before it to the one after it; `innerAt(t)`: whether an in-between
+    // ring makes the outline at normal angle t (the end rings' straight joining lines are drawn where not: the fallback). Null when a
+    // ring reaches the eye's plane.
+    const sweepOutline = (rs) => {
+      const es = [];
+      for (const g of rs) { if (depthOf(g.center) - g.radius <= NEAR) return null; es.push(projectedCircleEllipse(g.center, g.radius, g, projectPoint)); }
+      const last = es.length - 1;
+      const argAt = (t) => {
+        let best = 0, bh = ellipseSupport(es[0], t);
+        for (let j = 1; j < es.length; j++) { const h = ellipseSupport(es[j], t); if (h > bh + 1e-6) { bh = h; best = j; } }
+        return best;
+      };
+      const N = 360, arg = new Int32Array(N);
+      for (let i = 0; i < N; i++) arg[i] = argAt((i / N) * 2 * Math.PI);
+      const inner = (i) => arg[i] > 0 && arg[i] < last, innerAt = (t) => { const j = argAt(t); return j > 0 && j < last; };
+      let s0 = -1;
+      for (let i = 0; i < N; i++) if (!inner(i)) { s0 = i; break; }
+      const pt = (i) => ellipsePoint(es[arg[i]], (i / N) * 2 * Math.PI);
+      if (s0 < 0) { const L = []; for (let i = 0; i <= N; i++) L.push(pt(i % N)); return { runs: [L], innerAt }; }
+      const runs = [];
+      let cur = null;
+      for (let k = 1; k <= N; k++) {
+        const i = (s0 + k) % N, ip = (s0 + k - 1) % N;
+        if (inner(i)) { if (!cur) cur = [pt(ip)]; cur.push(pt(i)); }
+        else if (cur) { cur.push(pt(i)); runs.push(cur); cur = null; }
+      }
+      return { runs, innerAt };
     };
     const groupIms = (g) => { const m = g.find((n) => ims[n] || ringIms[n]); return g.map((n) => imOf(n, m)); };   // (a hull's parts, stand-ins toward one in front)
     // SHADING (rig.js SHADING): the whole color by how lit the object looks from the eye, and the dark / light fades' sizes and
@@ -1896,17 +1898,53 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
     modelReuse.built++;
     for (const S of r.solids || []) {
       if (S.sides) {   // (its named pairs: the side of their own outline facing `away`)
-        for (const { a, b, away, cross, both, bend, round, outside } of S.sides) {
+        for (const { a, b, away, cross, both, bend, round, outside, sweep, proxy } of S.sides) {
           // (DEBUG ONLY: the blue lines; a BENT side shapes the skin: built while its region is needed; the leg's bent sides, which no
           // skin region uses yet, are debug only)
           if (!debug.on && (!bend || !need('bend', [a, b]) || !(r.skinBends || (r.skinBends = new Set((r.skin || []).filter((g) => g.bend).map((g) => g.bend.join('|'))))).has(a + '|' + b))) continue;
+          const sw = sweep && sweepOutline(sweep);
+          if (sw) for (const pts of sw.runs) { pts.tag = a + '|' + b; bends.push(pts); }
           const A = imOf(a, b), B = imOf(b, a);
           if (!A || !B) continue;
+          if (sweep) {   // (the FALLBACK: each straight side joining the end rings where the sweep's curve doesn't make the outline)
+            for (const E of hullSides([A, B])) if (!(sw && sw.innerAt(E.t))) sides.push([E.p, E.q, S.name, a, b]);
+            continue;
+          }
           if (cross) { for (const E of innerTangents(A, B)) sides.push([E.p, E.q, S.name, a, b]); continue; }
           if (both) {   // (with `bend`: each of the two sides bent inward, as one picked side is below; the leg's calf)
-            for (const E of hullSides([A, B])) {
-              if (bend) { const pts = bentSide(A, B, E, bend * detailOf[a.slice(-1)], round); pts.tag = a + '|' + b; bends.push(pts); }
-              else sides.push([E.p, E.q, S.name, a, b]);
+            // (the knee's CONTACT, rig.js CLEAR (on the calf ball and the thigh's back ring): on the side facing the other part
+            // (`clear.toward` projected: the outward normal most along it), the lines wrap the shared contact patch (below))
+            const own = (n) => (ballOf[n] && ballOf[n].clear ? ballOf[n] : ringOf[n] && ringOf[n].clear ? ringOf[n] : null);
+            const cl = own(a) ? a : own(b) ? b : null, O = cl && own(cl), clr = O && O.clear, Ci = cl && (ims[cl] || ringIms[cl]);
+            const Es = hullSides([A, B]), bd = bend * detailOf[a.slice(-1)];
+            let side = null;
+            if (proxy && bend && clr && clr.patch && ringIms[clr.patch] && Ci) {
+              const c0 = O.center, rr = O.radius, c1 = { x: c0.x + clr.toward.x * rr, y: c0.y + clr.toward.y * rr, z: c0.z + clr.toward.z * rr };
+              if (depthOf(c0) > NEAR && depthOf(c1) > NEAR) {
+                const P0 = projectPoint(c0), P1 = projectPoint(c1);
+                let bs = -Infinity;
+                for (const E of Es) { const v = Math.cos(E.t) * (P1.x - P0.x) + Math.sin(E.t) * (P1.y - P0.y); if (v > bs) { bs = v; side = E; } }
+              }
+            }
+            const push = (pts) => { pts.tag = a + '|' + b; bends.push(pts); };
+            for (const E of Es) {
+              if (!bend) { sides.push([E.p, E.q, S.name, a, b]); continue; }
+              if (E !== side) { push(bentSide(A, B, E, bd, round)); continue; }
+              // (the CONTACT PATCH (rig.js CLEAR, a flat ring shared by both parts): the straight side from the knee ring to it (their
+              // common tangent on this side: the normal nearest this side's), then the bent curve from it to the part (their common
+              // tangent on this side, bent); the patch's own arc between is its purple outline. Both parts wrap the same patch,
+              // so their lines agree from any view)
+              const Pt = ringIms[clr.patch], Ri = cl === a ? B : A;
+              const near = (Ls) => { let best = null, bv = -Infinity; for (const F of Ls) { const v = Math.cos(F.t - E.t); if (v > bv) { bv = v; best = F; } } return bv > 0 ? best : null; };
+              // (ALWAYS through the patch while it exists (no switching back to the knee ring's line): a pair with no common tangent on
+              // this side (one image inside the other, or facing away) draws nothing; the patch's and rings' purple outlines go on)
+              const E2 = near(hullSides([Ri, Pt])), E3 = near(hullSides([Pt, Ci]));
+              if (E2) sides.push([E2.i === 0 ? E2.p : E2.q, E2.i === 0 ? E2.q : E2.p, S.name, a, b]);
+              if (!E3) continue;
+              // (bent at BOTH ends as any bent side: the patch's end turned round the patch, so the curve leaves it tangent to its
+              // outline. Edge-on (from the side) the patch's end is a corner and the turned start stays between the contact line and
+              // the straight tangent while their angle is at least the bend: the solve puts P there)
+              push(bentSide(Pt, Ci, E3, bd, round));
             }
             continue;
           }
@@ -2032,7 +2070,8 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       // now the larger of that line's and the knuckles' CENTERS' line (the web's region closes through the centers, so the arc stays
       // short of it): unchanged wherever the old cap allowed a web, continuous, and none only when even the centers pass the chord)
       const fOf = (P, Q) => { const ux = Q.x - P.x, uy = Q.y - P.y, d = mx * uy - my * ux; return Math.abs(d) > 1e-12 ? ((P.x - M.x) * uy - (P.y - M.y) * ux) / d : -Infinity; };
-      const fc = fOf(ims[ka].center, ims[kb].center);
+      // (a knuckle with no image (behind the eye's plane, or left out: its runs then came from stand-ins): no centers' cap)
+      const fc = ims[ka] && ims[kb] ? fOf(ims[ka].center, ims[kb].center) : -Infinity;
       if (Math.abs(qd) > 1e-12) {
         const f = Math.max(((Qa.x - M.x) * qy - (Qa.y - M.y) * qx) / qd, fc);
         if (f <= 0) continue;   // (the knuckle ends' line passes the chord: no room for a web)
@@ -2043,7 +2082,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
         pts.push({ x: (a * A.x + b * X.x + c * B.x) / d, y: (a * A.y + b * X.y + c * B.y) / d });
       }
       webbing.push(pts);   // (drawn BLUE, with the solids' sides)
-      const W = [...pts, ims[kb].center, ims[ka].center]; W.tag = 'web ' + ka + ' ' + kb; webRegions.push(W);   // (for the skin fill: closed through the knuckles' centers)
+      if (ims[ka] && ims[kb]) { const W = [...pts, ims[kb].center, ims[ka].center]; W.tag = 'web ' + ka + ' ' + kb; webRegions.push(W); }   // (for the skin fill: closed through the knuckles' centers; none for a knuckle with no image)
     }
     // CROSS CURVES (rig.js crossCurve): the two crossed lines L1 = p1 -> q1 and L2 = p2 -> q2 (p on a, q on b); p1 and q2 lie on
     // the same side, as do p2 and q1. Per side the Bezier (p1, C, q2) or (p2, C, q1), C the lines' crossing: tangent to a's

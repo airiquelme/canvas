@@ -109,7 +109,7 @@ loops per rig; the morph band costs about 15% more than the simple skin.
 
 ## The leg (model scene, 2026-12-02: STYLIZED, DEBUG LINES ONLY, no fill yet; rig.js)
 The user: a detailed knee (condyles, kneecap, tendon, hamstrings, two knee rings) and a two-headed calf were too complex: stylized
-instead, starting with the calves only. The knee keeps its placeholder ball and BENDS (flex -5..140, slider; about the side axis
+instead, starting with the calves only. The knee keeps its placeholder ball and BENDS (flex -5..160, slider; about the side axis
 through its center); the CALF is ONE ball (r 0.026, about 9 cm) at the back of the shin's upper third, a little inward, carried by
 the knee. Lines (SOLIDS `shin`): knee - calf both sides, calf - leg border both sides BENT inward (`both` + `bend`: each side bent,
 the Achilles taper), knee - leg border both sides (the shin's front). Kept from the detailed try: turns run DEEPEST FIRST (rest-

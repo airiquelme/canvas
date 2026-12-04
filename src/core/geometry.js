@@ -1037,3 +1037,34 @@ export function loopCircleCross(loop, s0, s1, center, radius) {
   }
   return null;
 }
+
+// (moved from illusionRender.js, 2026-12-03)
+// A BENT side (rig.js `bend`): the straight joining line E of ellipses A and B (normal angle E.t, outward) curved inward. Each end
+// moved round its own ellipse by `bend` degrees, A's normal turned toward B's side, B's toward A's, so the two tangents there lean
+// in and meet at X on the inner side of the line; the curve is the rational quadratic Bezier (end A, X, end B) with weight `round`,
+// an exact ellipse arc tangent to both ellipses and inside their triangle. When the tangents don't meet ahead of both ends: the
+// straight line. Sampled (32 steps), from A to B.
+export function bentSide(A, B, E, bend, round = 0.7) {
+  // (u: along the straight line, A's end to B's (not center to center: with very different radii that leans off the line and
+  // the turned tangents could miss each other))
+  const P0 = E.i === 0 ? E.p : E.q, Q0 = E.i === 0 ? E.q : E.p;
+  const n = { x: Math.cos(E.t), y: Math.sin(E.t) }, ux = Q0.x - P0.x, uy = Q0.y - P0.y;
+  // (a SHORT line, the circles nearly touching on screen: the turn is cut so neither end moves round its circle by more than a
+  // quarter of the line's length (else the turned tangents miss each other); continuous, so the bend fades instead of popping)
+  const L = Math.hypot(ux, uy), rr = Math.max(Math.hypot(P0.x - A.center.x, P0.y - A.center.y), Math.hypot(Q0.x - B.center.x, Q0.y - B.center.y), 1e-9);
+  // (a NEGATIVE bend curves the side OUTWARD: the ends turned away from each other, the tangents meet at X on the outer side)
+  const e = Math.sign(bend) * Math.min((Math.abs(bend) * Math.PI) / 180, Math.asin(Math.min(1, (0.25 * L) / rr)));
+  const sg = -n.y * ux + n.x * uy >= 0 ? 1 : -1, tA = E.t + sg * e, tB = E.t - sg * e;
+  const PA = ellipsePoint(A, tA), PB = ellipsePoint(B, tB);
+  const tan = (t, sgn) => { let d = { x: -Math.sin(t), y: Math.cos(t) }; if ((d.x * ux + d.y * uy) * sgn < 0) d = { x: -d.x, y: -d.y }; return d; };
+  const dA = tan(tA, 1), dB = tan(tB, -1), den = dA.x * dB.y - dA.y * dB.x;
+  const wx = PB.x - PA.x, wy = PB.y - PA.y, s = (wx * dB.y - wy * dB.x) / den, r = (wx * dA.y - wy * dA.x) / den;
+  const straight = [P0, Q0];
+  if (!(Math.abs(den) > 1e-12) || !(s > 0) || !(r > 0)) return straight;
+  const X = { x: PA.x + s * dA.x, y: PA.y + s * dA.y }, pts = [];
+  for (let k = 0; k <= 32; k++) {
+    const t = k / 32, a = (1 - t) * (1 - t), b = 2 * round * t * (1 - t), c = t * t, d = a + b + c;
+    pts.push({ x: (a * PA.x + b * X.x + c * PB.x) / d, y: (a * PA.y + b * X.y + c * PB.y) / d });
+  }
+  return pts;
+}

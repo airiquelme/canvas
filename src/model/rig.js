@@ -6,6 +6,9 @@
 // mirrored to a right one (names ending in L / R; its parent too, when the parent is mirrored). A bone joins each joint to its
 // parent (except a LANDMARK: a ball carried by its parent's bone, no bone of its own). Proportions as in figure.js (a 1.75 m body): ankle 0.039, knee 0.285, hip joints 0.53 (about 0.1 apart), shoulder
 // joints 0.818 (about 0.24 apart), the neck's base 0.83, the head's center 0.935.
+// the knee pit's share of the knee's bend (the knee rings' hinge): 0.5 keeps it on the bent knee's middle, so the thigh's and
+// the shin's rings pancake alike; more: the shin's ring flattens less and the thigh's more (0: the thigh's flat-free, 1: the shin's)
+const KNEE_PIT_SHARE = 0.5;
 export const RIG = [
   { name: 'pelvis', parent: null, at: [0, 0.53, 0] },
   { name: 'spine', parent: 'pelvis', at: [0, 0.62, -0.006] },
@@ -20,13 +23,25 @@ export const RIG = [
   { name: 'knuckles', parent: 'wrist', at: [0.175, 0.435, 0.015], mirror: true },
   { name: 'fingertip', parent: 'knuckles', at: [0.175, 0.385, 0.015], mirror: true },
   { name: 'thumb', parent: 'wrist', at: [0.165, 0.45, 0.04], mirror: true },
-  { name: 'hip', parent: 'pelvis', at: [0.05, 0.53, 0], mirror: true },
+  // the HIP: a PLACEHOLDER ball (2026-12-03, like the knee's: to place the thigh's border rings) of the thigh's top, about 16 cm
+  // across (the upper thigh's girth, about 50 cm round); the two nearly touch at the middle (1 cm apart)
+  { name: 'hip', parent: 'pelvis', at: [0.05, 0.53, 0], r: 0.045, mirror: true },
   // THE LEG (2026-12-02, STYLIZED, debug lines only so far: the user, a detailed knee and two-headed calf were too complex). The
   // KNEE keeps its PLACEHOLDER ball (about 10 cm across) and BENDS: its FLEX (+ bends it, the shin swinging back; 5 degrees of
   // hyperextension) about the side-to-side axis through its center; everything under it (the calf, the ankle, the foot) turns with
   // it.
-  { name: 'knee', parent: 'hip', at: [0.04, 0.285, 0.006], r: 0.028, mirror: true, turns: [
-    { name: 'flex', at: 'knee', dir: [1, 0, 0], range: [-5, 140] }] },
+  // (2026-12-03: its placeholder BALL removed: the knee's outline is now the sweep between its two border rings, SOLIDS `knee`)
+  { name: 'knee', parent: 'hip', at: [0.04, 0.285, 0.006], mirror: true, turns: [
+    { name: 'flex', at: 'knee', dir: [1, 0, 0], range: [-5, 160] }] },
+  // the knee's border rings' GUIDES (no ball, bone or red dot; 2026-12-03): the knee ball's FRONT twice, each carried by its own
+  // bone (the thigh's stays put, the shin's turns with the lower leg about the knee's center), and the KNEE PIT, the rings' shared
+  // hinge at the back of the knee's ball, turning by KNEE_PIT_SHARE of the bend (`share`): at a half it stays on the BENT KNEE'S
+  // MIDDLE (the bisector of thigh and shin), so the two rings are mirror images about it, each seen from its own bone the same:
+  // its front fixed, its back sliding toward the other bone, pancaking alike (at 140 degrees each 82% deep). The wedge between them
+  // opens by the whole bend. The skeleton bends at the knee's center; only the rings deform (RINGS `kneeAbove`, `kneeBelow`)
+  { name: 'kneePit', parent: 'knee', at: [0.04, 0.285, -0.022], share: KNEE_PIT_SHARE, guide: true, landmark: true, mirror: true },
+  { name: 'kneeFrontThigh', parent: 'hip', at: [0.04, 0.285, 0.034], guide: true, landmark: true, mirror: true },
+  { name: 'kneeFrontShin', parent: 'knee', at: [0.04, 0.285, 0.034], guide: true, landmark: true, mirror: true },
   // the CALF: ONE ball at the back of the shin's upper third, a little toward the inside (the real calf bulges more and lower on the
   // inner side), about 9 cm across: smaller than the knee, so the leg narrows under the knee and swells again behind
   { name: 'calf', parent: 'knee', at: [0.036, 0.205, -0.014], r: 0.026, landmark: true, mirror: true },
@@ -116,14 +131,32 @@ export const RIG = [
 // The LEG / FOOT BORDER: across the shin, just above the malleoli (they and the ankle are the foot's side of it), on the cone of
 // the knee's and ankle's balls (it lines up with the shin's blue lines); it stays with the shin as the foot turns.
 export const RINGS = [
-  { name: 'legBorder', joint: 'ankle', toward: 'knee', above: ['malleolusIn', 'malleolusOut'], gap: 0.003, radius: 'cone', mirror: true },
+  // the THIGH / HIP BORDER (PLACEHOLDER, 2026-12-03): across the thigh just past the hip's ball (`above`: its farthest point down
+  // the thigh, plus `gap`), on the cone of the hip's ball and the knee's width (`towardR`), so its image lies on the thigh's lines
+  { name: 'thighBorder', joint: 'hip', toward: 'knee', towardR: 0.028, above: ['hip'], gap: 0.005, radius: 'cone', mirror: true },
+  // the THIGH'S BACK (2026-12-03): a ring in the thigh border's plane, `grow` x its radius, moved BACK (rest-pose -fwd, in that
+  // plane) so the two share their front point: the thigh thicker behind its bone than in front; its lines to the knee's upper ring
+  // curve OUTWARD (the thigh fuller above, tapering into the knee). Stored with `back` and `side` (its in-plane unit axes: the
+  // CLEAR solve flattens it into an ellipse: shorter front to back, wider to the sides)
+  { name: 'thighBack', twin: 'thighBorder', grow: 1.25, mirror: true },
+  // (`towardR`: the knee's radius for the cone, its ball gone: the knee rings' width)
+  { name: 'legBorder', joint: 'ankle', toward: 'knee', towardR: 0.028, above: ['malleolusIn', 'malleolusOut'], gap: 0.003, radius: 'cone', mirror: true },
+  // the KNEE's two borders (2026-12-03), HINGED in the knee pit: a ring with `hinge` and `front` (joints or guides) is an ELLIPSE
+  // in the plane through the hinge's `axis` (rest-pose side, up, fwd; mirrored) and the front point, from the hinge (its back) to
+  // the front (its front), `width` body heights across (half). The thigh's (`kneeAbove`) and the shin's (`kneeBelow`) are one
+  // circle at rest (the knee ball's middle); as the knee bends each front stays with its bone while both backs stay at the pit (on
+  // the bent knee's middle: KNEE_PIT_SHARE): the two open at the front over the knee's ball by the whole bend, and each SQUISHES
+  // alike (the calf and thigh pancaking), so they never cross
+  { name: 'kneeAbove', hinge: 'kneePit', front: 'kneeFrontThigh', width: 0.028, axis: [1, 0, 0], mirror: true },
+  { name: 'kneeBelow', hinge: 'kneePit', front: 'kneeFrontShin', width: 0.028, axis: [1, 0, 0], mirror: true },
 ];
 
 // A side with `bend` (degrees) is drawn CURVED INWARD instead of straight (like the toes' webbing): on screen, its two ends
 // moved round their circles by `bend` toward each other's side of the straight line's normal, so the tangents there lean inward
 // and meet at a point X on the inner side; the curve is the rational quadratic Bezier end, X, end with weight `round` (an exact
-// ellipse arc), tangent to both circles and inside the triangle. 0 degrees: the straight line.
-const LUMP_BEND = 20, LUMP_ROUND = 0.7, CALF_BEND = 20;
+// ellipse arc), tangent to both circles and inside the triangle. 0 degrees: the straight line. A NEGATIVE bend curves it OUTWARD
+// (the ends turned away from each other: a swell; the knee to the calf).
+const LUMP_BEND = 20, LUMP_ROUND = 0.7, CALF_BEND = 20, KNEE_CALF_BEND = -20, THIGH_BEND = -20, KNEE_SWEEP = 16;
 // SOLIDS (debug: their sides, blue): each the convex HULL of some joints' balls and rings.
 // - without `sides`: every edge of its OUTLINE on screen (the hull of its parts' images: the image of a convex hull is the hull of
 //   the images), wherever two parts are neighbors on it;
@@ -136,10 +169,22 @@ export const SOLIDS = [
   // THE LEG (stylized, debug lines): the knee to the calf, both sides (the swell under the back of the knee); the calf to the leg
   // border, both sides BENT inward (the taper into the Achilles: `both` with `bend`); the knee to the leg border, both sides (the
   // shin's straight front seen from the side)
-  { name: 'shin', balls: ['knee', 'calf', 'ankle'], rings: ['legBorder'], mirror: true, sides: [
-    { a: 'knee', b: 'calf', both: true },
+  // (2026-12-03: from the knee's LOWER RING `kneeBelow`, not the knee's ball: each leg part ends on its own ring)
+  { name: 'shin', balls: ['calf', 'ankle'], rings: ['kneeBelow', 'legBorder'], mirror: true, sides: [
+    { a: 'calf', b: 'kneeBelow', both: true, bend: KNEE_CALF_BEND, round: LUMP_ROUND, proxy: true },   // (curved OUTWARD: the swell)
     { a: 'calf', b: 'legBorder', both: true, bend: CALF_BEND, round: LUMP_ROUND },
-    { a: 'knee', b: 'legBorder', both: true }] },
+    { a: 'kneeBelow', b: 'legBorder', both: true }] },
+  // the KNEE (debug lines, 2026-12-03; its placeholder ball removed): the outline SWEPT from its upper ring to its lower one
+  // (`sweep`: the joint the rings' fronts turn about): KNEE_SWEEP in-between rings, each hinged at the pit like the two, its front
+  // turned about the knee's center between theirs; the sweep's outline on screen where an in-between ring makes it (not the end
+  // rings: their own lines go on from there). Straight, the rings coincide and it shows nothing; bent, a rounded knee that
+  // follows the rings' deformation
+  { name: 'knee', balls: [], rings: ['kneeAbove', 'kneeBelow'], mirror: true, sides: [{ a: 'kneeAbove', b: 'kneeBelow', sweep: 'knee' }] },
+  // the THIGH (PLACEHOLDER, debug lines, 2026-12-03): its border under the hip (`thighBorder`) joined to the knee's UPPER RING
+  // `kneeAbove`, both sides
+  // (2026-12-03: from the thigh's BACK ring `thighBack`, both sides curved OUTWARD; the border ring stays, drawn, the hip's border)
+  { name: 'thigh', balls: [], rings: ['thighBorder', 'thighBack', 'kneeAbove'], mirror: true, sides: [
+    { a: 'thighBack', b: 'kneeAbove', both: true, bend: THIGH_BEND, round: LUMP_ROUND, proxy: true }] },
   // the MALLEOLI on the ankle: each lump joined to the ankle's ball only (the leg's lumps on the talus' dome), both sides of
   // their outline
   // (each lump: one line up to the leg border ring's edge, one down to the heel's circle, together WRAPPING ROUND THE LUMP: of each
@@ -256,7 +301,7 @@ export const NAILS = [1, 2, 3, 4, 5].map((i) => ({ toe: 'toe' + i, neck: neckOf(
 // real sizes: they shrink with distance like the object. EXEMPT edges: `exempt` hulls (balls and rings) are added to the outline
 // the fades are measured against, never drawn: the leg border ring's edge is no true edge (the leg will join there), so the shin
 // above it (border ring + knee) takes the fades off that edge.
-export const SHADING = { dark: 0.02, light: 0.012, exempt: [['legBorder', 'knee']] };
+export const SHADING = { dark: 0.02, light: 0.012, exempt: [['legBorder', 'kneeBelow']] };
 
 // SKIN DETAIL BY SIZE ON SCREEN (2026-12-02, the user: the full foot is for close ups only; most feet are seen far or tiny). The
 // foot's length on screen (canvas px) sets its DETAIL d (smoothstep): 1 from SKIN_DETAIL.full up, 0 under SKIN_DETAIL.simple.
@@ -404,7 +449,161 @@ function keptInside(G, combos, turns, dirs) {
   return out;
 }
 
-// The rig's joints in the world: { joints: { name: point }, bones: [[a, b]], rings: [...], balls: [...], solids: [...] } for a body `height` units tall standing at x, z
+// CLEAR (2026-12-03): the calf and the thigh kept off each other as the knee bends, SHARING the squish, an illusion (nothing 3D
+// is cut). SOLVED ONCE IN THE KNEE'S BEND PLANE (the user: the parts that first touch bend in one plane; what is seen exactly from
+// the side, projected along the knee's axis). There both straight back lines start at the knee pit H (the knee rings' shared
+// hinge): the thigh's to its back ring's back end Bb, the shin's tangent to the calf ball (its back side). The CONTACT LINE M is
+// their BISECTOR from H: each part gets half the room, neither has priority.
+// - ONE SHARED PROXY P on M (the user: both parts' last straight point, so they touch): the contact runs H -> P, both parts flat
+//   on it (in 3D a flat CONTACT PATCH, ring `patch`, both parts' outlines wrap it, so their lines agree from any view); from P each
+//   part's usual bent curve runs on to its part (the calf from the tangent from P, the thigh to Bb), both ends turned by its bend.
+//   Each part's contact would end where its straight line from P makes its bend's angle with M (there the turned start runs along
+//   M: no jump when contact begins; farther out it leans away from M, never across it);
+//   the shared P is the farther of the two, up to the calf's foot on M (past it nothing presses);
+// - a part reaching past M FLATTENS onto it, spreading to the sides: the calf (its center d from M, under r) squashed along M's
+//   normal to s = (d + r) / 2 (far side kept: its near side on M), down to `min` x r, wider along the knee's axis r (r / s)^0.75 and
+//   along M r (r / s)^0.25; the thigh's back ring (its back end past M) shortened front to back to a (its front point kept: its
+//   back end on M), wider to the sides R (R / a)^0.5, down to the border ring inside it (`base`: no gap left between their backs);
+// - past the thigh's floor the contact line turns about H toward the shin, through the floored back end, and the calf takes the
+//   rest: after its own share (against the bisector) its center is PUSHED toward the shin until it clears the turned line (the
+//   user: the shin's whole shape flattens).
+// Stored: `clear` { toward: the 3D direction to the other part, patch: the contact patch ring's name (none before contact) } on the
+// calf ball and the thigh's back ring.
+const CLEAR = [{ ball: 'calf', thigh: 'thighBack', patch: 'kneeContact', above: 'kneeAbove', below: 'kneeBelow', end: 'knee', min: 0.25, calfBend: KNEE_CALF_BEND, thighBend: THIGH_BEND, round: LUMP_ROUND }];
+function clearOf(b, TB, T1, B1, K, C, out, name) {
+  const ua = T1.hinge.axis, ul = Math.hypot(ua.x, ua.y, ua.z), u = { x: ua.x / ul, y: ua.y / ul, z: ua.z / ul };
+  const sub = (P, Q) => ({ x: P.x - Q.x, y: P.y - Q.y, z: P.z - Q.z }), dot = (P, Q) => P.x * Q.x + P.y * Q.y + P.z * Q.z;
+  const t0 = sub(TB.center, K), tu = dot(t0, u);
+  let e1 = { x: t0.x - u.x * tu, y: t0.y - u.y * tu, z: t0.z - u.z * tu };
+  const l1 = Math.hypot(e1.x, e1.y, e1.z);
+  if (!(l1 > 0)) return;
+  e1 = { x: e1.x / l1, y: e1.y / l1, z: e1.z / l1 };
+  const e2 = { x: u.y * e1.z - u.z * e1.y, y: u.z * e1.x - u.x * e1.z, z: u.x * e1.y - u.y * e1.x };
+  const to2 = (P) => { const w = sub(P, K); return { x: dot(w, e1), y: dot(w, e2) }; }, of2 = (v) => ({ x: e1.x * v.x + e2.x * v.y, y: e1.y * v.x + e2.y * v.y, z: e1.z * v.x + e2.z * v.y });
+  const norm = (v) => { const l = Math.hypot(v.x, v.y) || 1; return { x: v.x / l, y: v.y / l }; }, cross = (p, q) => p.x * q.y - p.y * q.x;
+  const H = to2(T1.hinge.H), Ft = to2(T1.hinge.F), Fs = to2(B1.hinge.F), R = TB.radius;
+  const front3 = { x: TB.center.x - TB.back.x * R, y: TB.center.y - TB.back.y * R, z: TB.center.z - TB.back.z * R };
+  const BbOf = (a) => to2({ x: front3.x + TB.back.x * 2 * a, y: front3.y + TB.back.y * 2 * a, z: front3.z + TB.back.z * 2 * a });
+  const Bb = BbOf(R), Cp = to2(b.center), r = b.radius, scale = Math.hypot(Bb.x - H.x, Bb.y - H.y);
+  // (the thigh's straight back line and its outward normal (away from its front); the calf's tangent from H on its back)
+  const dt = norm({ x: Bb.x - H.x, y: Bb.y - H.y });
+  let nt = { x: -dt.y, y: dt.x };
+  if (nt.x * (Ft.x - H.x) + nt.y * (Ft.y - H.y) > 0) nt = { x: -nt.x, y: -nt.y };
+  const tangent = (P, c, rr, away) => {   // (from P to the circle (c, rr): the tangent whose outward normal has away . n < 0)
+    const Dx = P.x - c.x, Dy = P.y - c.y, D = Math.hypot(Dx, Dy);
+    if (!(D > rr)) return null;
+    const al = Math.acos(rr / D), cs = Math.cos(al), sn = Math.sin(al), hx = Dx / D, hy = Dy / D;
+    let m = { x: hx * cs - hy * sn, y: hx * sn + hy * cs };
+    if (m.x * away.x + m.y * away.y > 0) m = { x: hx * cs + hy * sn, y: -hx * sn + hy * cs };
+    return { m, T: { x: c.x + m.x * rr, y: c.y + m.y * rr } };
+  };
+  const t0c = tangent(H, Cp, r, { x: Fs.x - H.x, y: Fs.y - H.y });
+  if (!t0c || !(scale > 0)) return;
+  const ds = norm({ x: t0c.T.x - H.x, y: t0c.T.y - H.y }), lenC = Math.hypot(t0c.T.x - H.x, t0c.T.y - H.y);
+  // (M: the bisector from H; its normal nM from the thigh toward the shin, turned from M as the thigh's normal is from its line)
+  const sm = { x: dt.x + ds.x, y: dt.y + ds.y };
+  if (!(Math.hypot(sm.x, sm.y) > 1e-6)) return;   // (the leg straight: nothing near)
+  const sg = cross(dt, nt) >= 0 ? 1 : -1, dM0 = norm(sm), nM0 = { x: -dM0.y * sg, y: dM0.x * sg }, n30 = of2(nM0);
+  // (the THIGH'S FLOOR (the user): it flattens until its back ring has no gap left with the border ring inside it (their back ends
+  // meet: a = the border's radius `base`). Past that the contact line turns about H toward the shin, through the floored back end:
+  // the calf takes the rest (below))
+  const db0 = nM0.x * (Bb.x - H.x) + nM0.y * (Bb.y - H.y), wn = Math.max(0.3, dot(TB.back, n30)), R0 = TB.base || C.min * R;
+  const a = db0 > 0 ? Math.max(R - db0 / wn / 2, R0) : R;
+  let dM = dM0, nM = nM0;
+  if (db0 > 0 && R - db0 / wn / 2 < R0) { const Bf = BbOf(R0); dM = norm({ x: Bf.x - H.x, y: Bf.y - H.y }); nM = { x: -dM.y * sg, y: dM.x * sg }; }
+  const n3 = of2(nM);
+  // (P = H + lambda M. Each curve LEAVES P ALONG M (it continues the straight run), so it stays on its part's side; its natural
+  // start is the straight line to its part turned by the bend, so its contact ends where that line makes the bend's angle with M:
+  // lambda_c for the calf (the tangent from P), lambda_t for the thigh (P -> Bb); the shared P the farther of the two, up to the
+  // reach (the calf's foot on M: past it nothing presses))
+  const beta = (Math.abs(C.calfBend) * Math.PI) / 180, betaT = (Math.abs(C.thighBend) * Math.PI) / 180;
+  const Pat = (lam) => ({ x: H.x + dM.x * lam, y: H.y + dM.y * lam });
+  const angC = (lam) => { const P = Pat(lam), tg = tangent(P, Cp, r, nM); if (!tg) return Infinity; const dx = tg.T.x - P.x, dy = tg.T.y - P.y; return Math.atan2(dx * nM.x + dy * nM.y, dx * dM.x + dy * dM.y); };
+  const angT = (lam) => { const P = Pat(lam), dx = Bb.x - P.x, dy = Bb.y - P.y; return Math.atan2(-(dx * nM.x + dy * nM.y), dx * dM.x + dy * dM.y); };
+  const reach = Math.max(0, dM.x * (Cp.x - H.x) + dM.y * (Cp.y - H.y));
+  const first = (ang, b0) => {   // (the least lambda in [0, reach] with ang >= b0, scanned then bisected; reach when none)
+    if (ang(0) >= b0) return 0;
+    let lo = 0;
+    for (let k = 1; k <= 32; k++) {
+      const x = (reach * k) / 32;
+      if (ang(x) >= b0) { let hi = x; for (let it = 0; it < 20; it++) { const md = (lo + hi) / 2; if (ang(md) >= b0) hi = md; else lo = md; } return hi; }
+      lo = x;
+    }
+    return reach;
+  };
+  const lam = Math.max(first(angC, beta), first(angT, betaT)), P = Pat(lam);
+  // (a part reaching past M FLATTENS onto it: the calf (its center dc from M, under r) to s = (dc + r) / 2, far side kept; the
+  // thigh's back ring (its back end db past M) shortened by db front to back, its front point kept)
+  // (the calf: its FAIR SHARE against the bisector (its pancake, far side kept); then, past the thigh's floor, its center PUSHED
+  // toward the shin (along the turned line's normal) just far enough that its near side clears the turned line: the shin's whole
+  // shape flattens, not only the calf more)
+  const dc = nM0.x * (Cp.x - H.x) + nM0.y * (Cp.y - H.y);
+  const s = dc < r ? Math.max((dc + r) / 2, C.min * r) : r;
+  let CpN = Cp, rN = r;
+  if (s < r) {   // (the calf's pancake)
+    const side = r * Math.pow(r / s, 0.75), along = r * Math.pow(r / s, 0.25);
+    const w = { x: u.y * n30.z - u.z * n30.y, y: u.z * n30.x - u.x * n30.z, z: u.x * n30.y - u.y * n30.x };
+    b.center = { x: b.center.x + n30.x * (r - s), y: b.center.y + n30.y * (r - s), z: b.center.z + n30.z * (r - s) };
+    b.axes = [[n30, s], [u, side], [w, along]];
+    b.radius = Math.max(s, side, along);
+    CpN = { x: Cp.x + nM0.x * (r - s), y: Cp.y + nM0.y * (r - s) }; rN = s;
+  }
+  const push = rN - (nM.x * (CpN.x - H.x) + nM.y * (CpN.y - H.y));   // (its near side past the turned line: nM ~ nM0, extent ~ rN)
+  if (dM !== dM0 && push > 0) {
+    b.center = { x: b.center.x + n3.x * push, y: b.center.y + n3.y * push, z: b.center.z + n3.z * push };
+    CpN = { x: CpN.x + nM.x * push, y: CpN.y + nM.y * push };
+  }
+  if (a < R) {   // (the thigh's pancake: its back ring shortened front to back (its front point kept), wider to the sides)
+    const side = R * Math.sqrt(R / a), rad = Math.max(a, side);
+    TB.center = { x: TB.center.x - TB.back.x * (R - a), y: TB.center.y - TB.back.y * (R - a), z: TB.center.z - TB.back.z * (R - a) };
+    TB.radius = rad;
+    TB.u = { x: TB.back.x * a / rad, y: TB.back.y * a / rad, z: TB.back.z * a / rad };
+    TB.v = { x: TB.side.x * side / rad, y: TB.side.y * side / rad, z: TB.side.z * side / rad };
+  }
+  // (the CONTACT PATCH: a flat ellipse in the contact plane (through M, along the knee's axis) from H to its end: semi-axes half its
+  // length along M and across the knee rings' width, narrowed near the start (half its length while under it: it grows from nothing
+  // at the pit, where the knee rings have no width). Its end: P, or farther once the parts are pressed flat: the round calf would
+  // sink r - d into the (final) line, d its center's distance to it, a flat of half-length c = sqrt(r^2 - d^2) round its foot on the
+  // line (the user: it grows as the shin and thigh flatten); across, at least c times the calf's sideways spread. Both parts'
+  // outlines wrap it (the renderer): edge-on from the side it is the segment H -> its end)
+  b.clear = { toward: { x: -n3.x, y: -n3.y, z: -n3.z } };
+  TB.clear = { toward: n3 };
+  const dF = nM.x * (Cp.x - H.x) + nM.y * (Cp.y - H.y), cF = dF < r ? Math.sqrt(r * r - Math.max(-r, dF) ** 2) : 0;
+  const len = Math.max(lam, cF > 0 ? reach + cF : 0);
+  if (!(len > 0)) return;
+  const dM3 = of2(dM), H3 = T1.hinge.H, ha = len / 2;
+  const hw = Math.max(Math.min(T1.hinge.a, ha), Math.min(ha, cF * Math.pow(r / s, 0.75)), 1e-9), rad = Math.max(ha, hw);
+  out.push({ name, joint: T1.joint, center: { x: H3.x + dM3.x * ha, y: H3.y + dM3.y * ha, z: H3.z + dM3.z * ha }, radius: rad,
+    u: { x: dM3.x * ha / rad, y: dM3.y * ha / rad, z: dM3.z * ha / rad }, v: { x: u.x * hw / rad, y: u.y * hw / rad, z: u.z * hw / rad } });
+  b.clear.patch = TB.clear.patch = name;
+}
+// A HINGED ring (RINGS `hinge`): the ellipse from the hinge H (its back) to the front F, in the plane of the hinge's unit axis u
+// and F, `a` across along u; stored as every ring, center + radius (u cos + v sin) with u, v scaled to semi-axis / radius (radius
+// the larger semi-axis); `hinge` keeps what a sweep needs (H, F, the axis, a)
+function hingedRing(name, joint, H, F, u, a, height) {
+  const w = { x: F.x - H.x, y: F.y - H.y, z: F.z - H.z }, wu = w.x * u.x + w.y * u.y + w.z * u.z;
+  const p = { x: w.x - wu * u.x, y: w.y - wu * u.y, z: w.z - wu * u.z }, pl = Math.hypot(p.x, p.y, p.z);
+  const b = Math.max(pl / 2, 1e-6 * height), radius = Math.max(a, b), v = { x: p.x / (pl || 1), y: p.y / (pl || 1), z: p.z / (pl || 1) };
+  return { name, joint, center: { x: H.x + p.x / 2, y: H.y + p.y / 2, z: H.z + p.z / 2 }, radius,
+    u: { x: (u.x * a) / radius, y: (u.y * a) / radius, z: (u.z * a) / radius }, v: { x: (v.x * b) / radius, y: (v.y * b) / radius, z: (v.z * b) / radius },
+    hinge: { H, F, axis: u, a } };
+}
+// The in-between rings of a SWEEP from hinged ring A to B (same hinge and axis): n + 2 rings, A first, B last, each front turned
+// about the center K (a joint) between A's and B's by an equal step of the angle between them about the axis
+function sweepRings(A, B, K, n, height) {
+  const u = A.hinge.axis, dA = { x: A.hinge.F.x - K.x, y: A.hinge.F.y - K.y, z: A.hinge.F.z - K.z }, dB = { x: B.hinge.F.x - K.x, y: B.hinge.F.y - K.y, z: B.hinge.F.z - K.z };
+  const dot = (p, q) => p.x * q.x + p.y * q.y + p.z * q.z, cross = (p, q) => ({ x: p.y * q.z - p.z * q.y, y: p.z * q.x - p.x * q.z, z: p.x * q.y - p.y * q.x });
+  const phi = Math.atan2(dot(u, cross(dA, dB)), dot(dA, dB) - dot(u, dA) * dot(u, dB));
+  const out = [A];
+  for (let i = 1; i <= n; i++) {
+    const th = (phi * i) / (n + 1), c = Math.cos(th), s = Math.sin(th), kx = cross(u, dA), kv = dot(u, dA);
+    const F = { x: K.x + dA.x * c + kx.x * s + u.x * kv * (1 - c), y: K.y + dA.y * c + kx.y * s + u.y * kv * (1 - c), z: K.z + dA.z * c + kx.z * s + u.z * kv * (1 - c) };
+    out.push(hingedRing(A.name + '~' + i, A.joint, A.hinge.H, F, u, A.hinge.a, height));
+  }
+  out.push(B);
+  return out;
+}
+// The rig's joints in the world:{ joints: { name: point }, bones: [[a, b]], rings: [...], balls: [...], solids: [...] } for a body `height` units tall standing at x, z
 // (the ground at y) facing yaw (its front along (cos yaw, sin yaw)). `pose`: { joint: { turn: degrees } } (both sides alike),
 // clamped to each turn's range.
 export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, rings = RINGS, solids = SOLIDS, outlines = OUTLINES, skin = SKIN_HULLS, nails = NAILS, shading = SHADING, pose = {} }) {
@@ -463,7 +662,27 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
   // the rings: { center, radius, u, v } (world; u, v: unit, across the bone)
   const placed = [];
   for (const g of rings) for (const k of g.mirror ? ['L', 'R'] : ['']) {
-    const J = joints[g.joint + k], T = joints[g.toward + k], dx = T.x - J.x, dy = T.y - J.y, dz = T.z - J.z, l = Math.hypot(dx, dy, dz);
+    if (g.hinge) {   // (HINGED: an ellipse from the hinge to the front, `width` across along the axis)
+      // (stored as every ring: center + radius (u cos + v sin), u and v here not unit: semi-axes / radius, radius the larger)
+      const H = joints[g.hinge + k] || guides[g.hinge + k], F = joints[g.front + k] || guides[g.front + k];
+      const sg = k === 'R' ? -1 : 1, O = world([0, 0, 0]), A1 = world([g.axis[0] * sg, g.axis[1], g.axis[2]]);
+      let u = { x: A1.x - O.x, y: A1.y - O.y, z: A1.z - O.z };
+      const ul = Math.hypot(u.x, u.y, u.z); u = { x: u.x / ul, y: u.y / ul, z: u.z / ul };
+      placed.push(hingedRing(g.name + k, g.hinge + k, H, F, u, g.width * height, height));
+      continue;
+    }
+    if (g.twin) {   // (a TWIN ring: in another ring's plane, grown, moved back so they share the front point)
+      const T = placed.find((q) => q.name === g.twin + k), O = world([0, 0, 0]), Bw = world([0, 0, -1]), Sw = world([1, 0, 0]);
+      const nn = { x: T.u.y * T.v.z - T.u.z * T.v.y, y: T.u.z * T.v.x - T.u.x * T.v.z, z: T.u.x * T.v.y - T.u.y * T.v.x };
+      const inPlane = (P) => { const w = { x: P.x - O.x, y: P.y - O.y, z: P.z - O.z }, d = w.x * nn.x + w.y * nn.y + w.z * nn.z, q = { x: w.x - nn.x * d, y: w.y - nn.y * d, z: w.z - nn.z * d }, l = Math.hypot(q.x, q.y, q.z); return { x: q.x / l, y: q.y / l, z: q.z / l }; };
+      const side = inPlane(Sw), b0 = inPlane(Bw), bs = b0.x * side.x + b0.y * side.y + b0.z * side.z;
+      let back = { x: b0.x - side.x * bs, y: b0.y - side.y * bs, z: b0.z - side.z * bs };
+      const bl = Math.hypot(back.x, back.y, back.z); back = { x: back.x / bl, y: back.y / bl, z: back.z / bl };
+      const R = T.radius * g.grow, sh = R - T.radius;
+      placed.push({ name: g.name + k, joint: T.joint, center: { x: T.center.x + back.x * sh, y: T.center.y + back.y * sh, z: T.center.z + back.z * sh }, radius: R, u: back, v: side, back, side, base: T.radius });
+      continue;
+    }
+    const J =joints[g.joint + k], T = joints[g.toward + k], dx = T.x - J.x, dy = T.y - J.y, dz = T.z - J.z, l = Math.hypot(dx, dy, dz);
     const d = { x: dx / l, y: dy / l, z: dz / l };
     let off = (g.offset || 0) * height;
     if (g.above) {   // (just past the named balls along d)
@@ -478,7 +697,7 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
     // radius at axial distance x from the joint's center r1 / cos a + x tan a)
     let radius = g.radius * height;
     if (g.radius === 'cone') {
-      const r1 = rig.find((q) => q.name === g.joint).r * height, r2 = rig.find((q) => q.name === g.toward).r * height;
+      const r1 = rig.find((q) => q.name === g.joint).r * height, r2 = (g.towardR ?? rig.find((q) => q.name === g.toward).r) * height;
       const sa = (r2 - r1) / l, ca = Math.sqrt(1 - sa * sa);
       radius = r1 / ca + (off * sa) / ca;
     }
@@ -491,6 +710,12 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
   // the joints' BALLS (debug, purple): those with a radius r, { name, center, radius }
   const balls = [];
   for (const j of rig) if (j.r) for (const k of j.mirror ? ['L', 'R'] : ['']) balls.push({ name: j.name + k, center: joints[j.name + k], radius: j.r * height });
+  // CLEAR: the calf's and the thigh's proxies and pancakes, solved in the knee's bend plane
+  for (const C of CLEAR) for (const k of ['L', 'R']) {
+    const b = balls.find((q) => q.name === C.ball + k), at = (n) => placed.find((g) => g.name === n + k);
+    const TB = at(C.thigh), T1 = at(C.above), B1 = at(C.below);
+    if (b && TB && TB.back && T1 && T1.hinge && B1 && B1.hinge) clearOf(b, TB, T1, B1, joints[C.end + k], C, placed, C.patch + k);
+  }
   // the solids: { balls, rings (names), sides: [{ a, b, away: a unit world direction }] or null (its outline's edges) }
   const solidsOut = [];
   // (away: one [from, to] pair of joints, or several, their unit directions summed: a diagonal; a unit world vector)
@@ -504,8 +729,12 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
     return { x: wx / l, y: wy / l, z: wz / l };
   };
   for (const S of solids) for (const k of S.mirror ? ['L', 'R'] : ['']) {
-    const sides = S.sides ? S.sides.map(({ a, b, away, cross, both, bend, round, outside }) => {
-      if (cross || both) return { a: a + k, b: b + k, cross, both, bend, round };
+    const sides = S.sides ? S.sides.map(({ a, b, away, cross, both, bend, round, outside, sweep, proxy }) => {
+      if (sweep) {
+        const A = placed.find((g) => g.name === a + k), B = placed.find((g) => g.name === b + k);
+        return { a: a + k, b: b + k, sweep: sweepRings(A, B, joints[sweep + k], KNEE_SWEEP, height) };
+      }
+      if (cross || both) return { a: a + k, b: b + k, cross, both, bend, round, proxy };
       if (outside) return { a: a + k, b: b + k, outside: outside + k, bend, round };
       return { a: a + k, b: b + k, away: awayOf(away, k), bend, round };
     }) : null;
