@@ -386,7 +386,7 @@ function keptMap(K, ims, ringIms, tol) {
   }
   return M;
 }
-export function buildModelScene({ height = 300, pose = {}, crowd = 1, spacing = 70 } = {}) {   // (pose: rig.js placeRig's; crowd: n x n rigs, `spacing` apart (tools))
+export function buildModelScene({ height = 300, pose = {}, build = {}, crowd = 1, spacing = 70 } = {}) {   // (pose, build: rig.js placeRig's; crowd: n x n rigs, `spacing` apart (tools))
   objects.length = 0;
   skipped = 0;
   terrain = null;
@@ -397,7 +397,7 @@ export function buildModelScene({ height = 300, pose = {}, crowd = 1, spacing = 
   precomputeRig();   // (once: the hull members that never reach the outline; the loading screen runs it first)
   for (let i = 0; i < crowd; i++) for (let j = 0; j < crowd; j++) {
     const x = (i - (crowd - 1) / 2) * spacing, z = (j - (crowd - 1) / 2) * spacing;
-    rigs.push(placeRig({ height, x, y: 0, z, yaw: crowd > 1 ? (i * 7 + j * 3) * 0.7 : 0, pose }));
+    rigs.push(placeRig({ height, x, y: 0, z, yaw: crowd > 1 ? (i * 7 + j * 3) * 0.7 : 0, pose, build }));
   }
   tree = null;
 }
@@ -1704,7 +1704,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       }
       minOf[sd] = m;
     }
-    const ims = {}, sides = [], picked = new Map(), bends = [], bentOf = new Map();   // (picked: each `away` side drawn, by sideKey, for the outlines)
+    const ims = {}, sides = [], picked = new Map(), bends = [], bentOf = new Map(), pairPaths = new Map(), patchTouch = new Map();   // (patchTouch: per knee ring, where its straight runs to the contact patch touch it) (picked: each `away` side drawn, by sideKey, for the outlines)
     const X = { x: 1, y: 0, z: 0 }, Y = { x: 0, y: 1, z: 0 }, Z = { x: 0, y: 0, z: 1 };
     // (the balls projected: a simple foot only those it uses (rig.js lodBalls), a minimal one only the ankle, the heel and the
     // exempt hulls' (rig.js minimal.balls), plus its FORE ellipsoid)
@@ -1782,12 +1782,15 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
     const imOf = (n, m) => {   // (n's image, or its stand-in toward m when n crosses the eye's plane and m is in front)
       const own = ims[n] || ringIms[n];
       if (own || m == null) return own;
-      const A = ballOf[n], B = ballOf[m] || ringOf[m];
+      // (a RING crossing the plane (2026-12-04: the leg's rings had none, so close up whole segments and their lines vanished): a
+      // stand-in circle in the ring's own plane orientation, moved the same way, its image the exact projected circle)
+      const A = ballOf[n] || ringOf[n], B = ballOf[m] || ringOf[m];
       if (!A || !B) return null;
       const lim = 2 * NEAR, fa = depthOf(A.center) - A.radius, fb = depthOf(B.center) - B.radius;
       if (fb <= lim || fa >= lim) return null;
       const t = (lim - fa) / (fb - fa), c = { x: A.center.x + (B.center.x - A.center.x) * t, y: A.center.y + (B.center.y - A.center.y) * t, z: A.center.z + (B.center.z - A.center.z) * t };
       const R = A.radius + (B.radius - A.radius) * t;
+      if (!ballOf[n]) return projectedCircleEllipse(c, R, A, projectPoint);
       const e = ellipsoidImage(projector, c, [[X, R], [Y, R], [Z, R]]);
       return e ? { center: { x: e.x, y: e.y }, a: e.a, b: e.b, angle: e.angle } : null;
     };
@@ -1830,31 +1833,230 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
     // light level needs no projection; the fades take their screen direction and size at the center, or, when it is behind the
     // eye, at the skin ball farthest in front; none in front: the level alone)
     const skinNames = r.skinNames || (r.skinNames = [...new Set((r.skin || []).flatMap((g) => (Array.isArray(g) ? g : [])))]);
-    const shadingNow = (exempt) => {
+    // (`names`, `hulls`: a SEGMENT's (rig.js SEGMENTS): its parts' centers (balls or rings) and its exempt hulls; default the foot's)
+    const centerOf = (n) => (ballOf[n] && ballOf[n].center) || (ringOf[n] && ringOf[n].center);
+    // (EACH FOOT ITS OWN PART (2026-12-05, the user): its own record, fill, depth, tone and fades from its own center; `foot` marks
+    // the side on the names list)
+    const footNames = r.footNames || (r.footNames = Object.fromEntries(['L', 'R'].map((sd) => [sd, Object.assign(skinNames.filter((n) => n.endsWith(sd)), { foot: sd })])));
+    // (SMOOTH ACROSS THE BORDER RINGS (2026-12-04): each part's FADES from its own center; their outline takes in the NEIGHBORS'
+    // fills (`extra`, rig.js SEGMENTS `next`), so near a ring both parts measure against the same outline. The TONE is each part's
+    // own (the foot's flat), a segment's a GRADIENT between its end rings (`ends`), each ring's level shared by both parts it
+    // parts: the foot's own level at a ring the foot uses (the leg border), else the level at the ring's center)
+    const meanOf = (ns) => { const cs = ns.map(centerOf).filter(Boolean), js = cs.length ? cs : Object.values(r.joints); return { js, C: js.reduce((a, p) => ({ x: a.x + p.x / js.length, y: a.y + p.y / js.length, z: a.z + p.z / js.length }), { x: 0, y: 0, z: 0 }) }; };
+    const cosAt = (P, L) => { const vx = camPos.x - P.x, vy = camPos.y - P.y, vz = camPos.z - P.z, vl = Math.hypot(vx, vy, vz) || 1; return (vx * L.x + vy * L.y + vz * L.z) / vl; };
+    const footLevel = {};
+    // (a fade's size and offset at a point (its own px per unit and view): a part's at its center, a ring's at the ring's)
+    const fadeAt = (P, L) => {
+      if (!P || depthOf(P) <= NEAR) return null;
+      const c = cosAt(P, L), sn = Math.sqrt(Math.max(0, 1 - c * c)), P0 = projectPoint(P), P1 = projectPoint({ x: P.x + L.x, y: P.y + L.y, z: P.z + L.z });
+      const dl = Math.hypot(P1.x - P0.x, P1.y - P0.y);
+      return { x: P0.x, y: P0.y, dir: dl > 1e-9 ? { x: (P1.x - P0.x) / dl, y: (P1.y - P0.y) / dl } : { x: 0, y: 0 }, sin: sn, dark: r.shading.dark * (1 - c) / 2 * P0.scale, light: r.shading.light * sn * P0.scale };
+    };
+    // (`blends`: [[ring, inside point or null (the part's center)]]: near each, the part's fades CROSS-FADE into the RING's (its
+    // fades at the ring's center): both parts meeting there show the ring's at the ring and their own past a band of RING_BLEND x the
+    // larger thickness, so a fade runs on smoothly into the next part; none where the ring's fade is within RING_SAME of the part's)
+    // (a part's own fade at its center (or its part farthest in front), for the corners' averages; per frame)
+    const partFades = new Map();
+    const partFade = (names) => {
+      if (partFades.has(names)) return partFades.get(names);
+      const { js, C } = meanOf(names);
+      let At = depthOf(C) > NEAR ? C : null;
+      if (!At) for (const p of js) if (depthOf(p) > NEAR && (!At || depthOf(p) > depthOf(At))) At = p;
+      const F = At && light.dir ? fadeAt(At, light.dir) : null;
+      partFades.set(names, F);
+      return F;
+    };
+    const inLoop = (L, x, y) => {
+      let c = false;
+      for (let i = 0, j = L.length - 1; i < L.length; j = i++) { const a = L[i], b = L[j]; if ((a.y > y) !== (b.y > y) && x < ((b.x - a.x) * (y - a.y)) / (b.y - a.y) + a.x) c = !c; }
+      return c;
+    };
+    // (`own`: the part's own loops (or a function giving them), for the CORNERS' visibility)
+    const shadingNow = (exempt, names = skinNames, hulls = r.shading && r.shading.exempt, ends = null, extra = null, blends = null, own = null) => {
       if (!(r.shading && light.on && light.dir)) return null;
       const L = light.dir;
-      const cs = skinNames.map((n) => ballOf[n] && ballOf[n].center).filter(Boolean);
-      const js = cs.length ? cs : Object.values(r.joints);
-      const Ctr = js.reduce((a, p) => ({ x: a.x + p.x / js.length, y: a.y + p.y / js.length, z: a.z + p.z / js.length }), { x: 0, y: 0, z: 0 });
-      const vx = camPos.x - Ctr.x, vy = camPos.y - Ctr.y, vz = camPos.z - Ctr.z, vl = Math.hypot(vx, vy, vz) || 1;
-      const c = (vx * L.x + vy * L.y + vz * L.z) / vl, sn = Math.sqrt(Math.max(0, 1 - c * c)), level = (1 + c) / 2;
+      const { js, C: Ctr } = meanOf(names);
+      const level = (1 + cosAt(Ctr, L)) / 2;
+      if (names.foot) footLevel[names.foot] = level;
+      const c = cosAt(Ctr, L), sn = Math.sqrt(Math.max(0, 1 - c * c));
       let At = depthOf(Ctr) > NEAR ? Ctr : null;
       if (!At) for (const p of js) if (depthOf(p) > NEAR && (!At || depthOf(p) > depthOf(At))) At = p;
-      const sh = { level, dir: { x: 0, y: 0 }, sin: sn, dark: 0, light: 0, exempt: [] };
+      const sh = { level, dir: { x: 0, y: 0 }, sin: sn, dark: 0, light: 0, exempt: [], rings: null };
+      if (ends) {   // (the tone GRADIENT: each end ring's level at its projected center; none while they coincide on screen)
+        const E = ends.map((n) => centerOf(n)), lv = ends.map((n, i) => { const fs = n.slice(-1); return footLevel[fs] != null && footNames[fs] && footNames[fs].includes(n) ? footLevel[fs] : (1 + cosAt(E[i], L)) / 2; });
+        if (E.every((q) => q && depthOf(q) > NEAR)) {
+          const P0 = projectPoint(E[0]), P1 = projectPoint(E[1]);
+          if (Math.hypot(P1.x - P0.x, P1.y - P0.y) > 0.5) sh.grad = { x0: P0.x, y0: P0.y, x1: P1.x, y1: P1.y, l0: lv[0], l1: lv[1] };
+          sh.level = (lv[0] + lv[1]) / 2;
+        }
+      }
       if (At) {
         const P0 = projectPoint(At), P1 = projectPoint({ x: At.x + L.x, y: At.y + L.y, z: At.z + L.z });
         const dl = Math.hypot(P1.x - P0.x, P1.y - P0.y);
         sh.dir = dl > 1e-9 ? { x: (P1.x - P0.x) / dl, y: (P1.y - P0.y) / dl } : { x: 0, y: 0 };
         sh.dark = r.shading.dark * (1 - c) / 2 * P0.scale; sh.light = r.shading.light * sn * P0.scale;
+        if (blends) for (const [rn, inside] of blends) {
+          const F = fadeAt(centerOf(rn), L), I = inside || Ctr;
+          if (!F || !I || depthOf(I) <= NEAR) continue;
+          const big = Math.max(sh.dark, sh.light, F.dark, F.light);
+          const off = Math.hypot(F.dir.x * F.sin * F.dark - sh.dir.x * sh.sin * sh.dark, F.dir.y * F.sin * F.dark - sh.dir.y * sh.sin * sh.dark);
+          if (!(big > 0) || (Math.abs(F.dark - sh.dark) < RING_SAME * big && Math.abs(F.light - sh.light) < RING_SAME * big && off < RING_SAME * big)) continue;
+          const Q = projectPoint(I), ux = Q.x - F.x, uy = Q.y - F.y, ul = Math.hypot(ux, uy);
+          if (!(ul > 1e-6)) continue;
+          // (the band starts at the ring IMAGE's far edge toward the part, not its center: the seam where the two fills meet is
+          // that ellipse's edge, so both parts show the ring's fade all over it)
+          const Ei = ringIms[rn], vx = ux / ul, vy = uy / ul, h = Ei ? Math.max(0, ellipseSupport(Ei, Math.atan2(vy, vx)) - (F.x * vx + F.y * vy)) : 0;
+          (sh.rings || (sh.rings = [])).push({ ...F, x: F.x + vx * h, y: F.y + vy * h, ux: vx, uy: vy, D: RING_BLEND * big });
+        }
         if (exempt) Object.defineProperty(sh, 'exempt', { get: exempt });   // (a reused skin's: mapped only when read, Canvas 2D)
-        else for (const g of r.shading.exempt) { const es = groupIms(g); if (es.every((e) => e)) sh.exempt.push(hullLoop(es)); }
+        else {
+          for (const g of hulls) { const es = groupIms(g); if (es.every((e) => e)) sh.exempt.push(hullLoop(es)); }
+          if (extra) sh.exempt.push(...extra);
+          // (all turned alike: the GPU fills them as ONE nonzero union, where loops turned opposite ways cancel where they overlap)
+          sh.exempt = sh.exempt.map((L) => {   // (copies: hulls and the neighbors' loops are shared)
+            let A = 0;
+            for (let k = 0; k < L.length; k++) { const p = L[k], q = L[(k + 1) % L.length]; A += p.x * q.y - q.x * p.y; }
+            return A < 0 ? L.slice().reverse() : L;
+          });
+        }
+        // CORNERS (2026-12-05, the user): where a part's edge reaches a border ring, the part across the ring has no edge there (only
+        // the ring), so its fade stopped dead. At each blend ring the CORNERS (where the NEIGHBOR's own outline leaves the ring's
+        // image: just outside the image its fill starts or stops, sampled round it and bisected; the support points square to the
+        // ring's axis, used first, were not where the blue lines met the ring) RADIATE the arriving fade into this part: the NEIGHBOR's fade
+        // (its thickness and offset, at its own center), as an edge with no width at that point (alpha falls with the distance r:
+        // the edge's profile, r in place of the distance from the edge), combined with the part's own fade by the LARGER of the
+        // two (a part whose own edge reaches the corner keeps it). No average, no axis, no blend radius (tried: they made the
+        // corners jump). Down to nothing as the corner lies deeper inside the fills the NEIGHBOR's fade is measured against (its
+        // own, its neighbors': where its edge has no fade); measured against this part's neighbors instead, the calf's fill hid
+        // the knee pit's corner.
+        if (blends && own) {
+          for (const [rn, , other, nb] of blends) {
+            let mask = null;
+            const Ei = ringIms[rn], B = other && partFade(other), NL = nb ? nbLoopsOf(nb) : [];
+            const Tk = B ? Math.max(B.dark, B.light) : 0;
+            if (!Ei || !B || !(Tk > 0) || !NL.length) continue;
+            const off = (th) => ({ x: B.dir.x * B.sin * th, y: B.dir.y * B.sin * th });
+            const ca = Math.cos(Ei.angle || 0), sa = Math.sin(Ei.angle || 0), eps = 1.5 / fit;
+            const at = (t) => {   // (the ring image's point at t, its outward normal and tangent)
+              const c = Math.cos(t), s2 = Math.sin(t), lx = Ei.a * c, ly = Ei.b * s2;
+              let mx = c / (Ei.a || 1e-9), my = s2 / (Ei.b || 1e-9); const ml = Math.hypot(mx, my) || 1; mx /= ml; my /= ml;
+              const tx = -Ei.a * s2, ty = Ei.b * c, tl = Math.hypot(tx, ty) || 1;
+              return { x: Ei.center.x + lx * ca - ly * sa, y: Ei.center.y + lx * sa + ly * ca, ox: mx * ca - my * sa, oy: mx * sa + my * ca, tx: (tx * ca - ty * sa) / tl, ty: (tx * sa + ty * ca) / tl };
+            };
+            const inXY = (x, y) => NL.some((L) => L.length > 2 && inLoop(L, x, y));
+            const inNb = (t, e = eps) => { const P = at(t); return inXY(P.x + P.ox * e, P.y + P.oy * e); };
+            // (where the NEIGHBOR's outline leaves the ring: just outside the ring's image, its fill starts or stops)
+            const N = 96, ins = [];
+            for (let k = 0; k <= N; k++) ins.push(inNb((2 * Math.PI * k) / N));
+            for (let k = 0; k < N; k++) {
+              if (ins[k] === ins[k + 1]) continue;
+              let lo = (2 * Math.PI * k) / N, hi = (2 * Math.PI * (k + 1)) / N;
+              for (let b = 0; b < 10; b++) { const m = (lo + hi) / 2; if (inNb(m) === ins[k]) lo = m; else hi = m; }
+              const tc = (lo + hi) / 2, P = at(tc), sg = ins[k] ? 1 : -1, x = P.x, y = P.y;
+              // (the EDGE's outward normal: the neighbor's outline found again a little farther out (eps2), the normal of the
+              // line through both points, out of the neighbor; along the ring when that fails (the ring's tangent alone pointed
+              // into the fills where an edge meets the ring at a shallow angle: the knee pit))
+              let nx = P.tx * sg, ny = P.ty * sg;
+              const e2 = 5 / fit, dt = 0.35;
+              if (inNb(tc - dt, e2) !== inNb(tc + dt, e2)) {
+                let a0 = tc - dt, a1 = tc + dt; const s0 = inNb(a0, e2);
+                for (let b = 0; b < 12; b++) { const m = (a0 + a1) / 2; if (inNb(m, e2) === s0) a0 = m; else a1 = m; }
+                const Q2 = at((a0 + a1) / 2), q1x = P.x + P.ox * eps, q1y = P.y + P.oy * eps, q2x = Q2.x + Q2.ox * e2, q2y = Q2.y + Q2.oy * e2;
+                const dx = q2x - q1x, dy = q2y - q1y, dl = Math.hypot(dx, dy);
+                if (dl > 1e-9) {
+                  let mx = -dy / dl, my = dx / dl;
+                  const hx = (q1x + q2x) / 2, hy = (q1y + q2y) / 2, h = 1 / fit;
+                  if (inXY(hx + mx * h, hy + my * h) && !inXY(hx - mx * h, hy - my * h)) { mx = -mx; my = -my; }
+                  nx = mx; ny = my;
+                }
+              }
+              // (weighted by how deep the corner lies inside the fills the NEIGHBOR's fade is measured against (its own, its
+              // neighbors' and this part's): out along its edge's normal to where they end; none there: its edge has no fade)
+              if (!mask) { const o = typeof own === 'function' ? own() : own; mask = [...NL, ...o, ...nbOf(nb).flatMap((m) => nbLoopsOf(m))]; }
+              const inside = (t) => mask.some((L) => L.length > 2 && inLoop(L, x + nx * t, y + ny * t));
+              let ex = Infinity;
+              if (!inside(eps)) ex = 0;
+              else for (let jj = 1, lo2 = 0; jj <= 16; jj++) {
+                const t = (2 * Tk * jj) / 16;
+                if (!inside(t)) { let hi2 = t; for (let b = 0; b < 8; b++) { const m = (lo2 + hi2) / 2; if (inside(m)) lo2 = m; else hi2 = m; } ex = hi2; break; }
+                lo2 = t;
+              }
+              const e = Math.min(1, ex / Tk), w = 1 - e * e * (3 - 2 * e);
+              if (w > 0) (sh.spots || (sh.spots = [])).push({ x, y, nx, ny, dark: B.dark, light: B.light, offDark: off(B.dark), offLight: off(B.light), w });
+            }
+          }
+        }
       }
       return sh;
     };
+    // (the rings a part cross-fades at: a segment's `ends` that have a neighbor (`next`, same order), into its own center; the
+    // foot's: the rings its neighbors share with it (the shins' 'foot' end), into that side's ankle)
+    // (RING EXTENSIONS (2026-12-04): past each border ring a part shares, the ring's straight continuation into the neighbor (the
+    // hull of its image and its image moved RING_EXT body heights along its axis, away from the part) is added to the outline the
+    // fades are measured against: a short neighbor (the knee, nearly flat when straight) left the ring's own edge bare once the
+    // fade's offset passed it, and the ring got a fade of its own. Fades are clipped to the part's own fill, so this only reaches
+    // in near the ring)
+    const extOf = (rings, from) => rings.flatMap((rn) => {
+      const g = ringOf[rn];
+      if (!g || !from || !g.u || !g.v) return [];
+      let n = { x: g.u.y * g.v.z - g.u.z * g.v.y, y: g.u.z * g.v.x - g.u.x * g.v.z, z: g.u.x * g.v.y - g.u.y * g.v.x };
+      const nl = Math.hypot(n.x, n.y, n.z) || 1, sg = (g.center.x - from.x) * n.x + (g.center.y - from.y) * n.y + (g.center.z - from.z) * n.z >= 0 ? 1 : -1;
+      const L = RING_EXT * (r.height || 1) * sg / nl, c2 = { x: g.center.x + n.x * L, y: g.center.y + n.y * L, z: g.center.z + n.z * L };
+      if (depthOf(g.center) - g.radius <= NEAR || depthOf(c2) - g.radius <= NEAR) return [];
+      const L2 = hullLoop([projectedCircleEllipse(g.center, g.radius, g, projectPoint), projectedCircleEllipse(c2, g.radius, g, projectPoint)]);
+      return L2 && L2.length > 2 ? [L2] : [];
+    });
+    const meanOf3 = (ns) => { const cs = ns.map(centerOf).filter(Boolean); return cs.length ? { x: cs.reduce((a, c) => a + c.x, 0) / cs.length, y: cs.reduce((a, c) => a + c.y, 0) / cs.length, z: cs.reduce((a, c) => a + c.z, 0) / cs.length } : null; };
+    const segExtOf = (S) => extOf((S.ends || []).filter((n, i) => S.next && S.next[i]), meanOf3(S.parts));
+    const footExtOf = (sd) => (r.segments || []).filter((S) => S.next && S.next.includes('foot') && S.name.endsWith(sd)).flatMap((S) => extOf([S.ends[S.next.indexOf('foot')]], r.joints['ankle' + S.ends[S.next.indexOf('foot')].slice(-1)]));
+    const segBlendsOf = (S) => (S.ends || []).flatMap((n, i) => { const nx = S.next && S.next[i]; if (!nx) return []; const o = nx === 'foot' ? footNames[S.name.slice(-1)] : ((r.segments || []).find((U) => U.name === nx) || {}).parts; return [[n, null, o, nx === 'foot' ? 'foot' + S.name.slice(-1) : nx]]; });
+    const footBlendsOf = (sd) => (r.segments || []).filter((S) => S.next && S.next.includes('foot') && S.name.endsWith(sd)).map((S) => { const n = S.ends[S.next.indexOf('foot')]; return [n, r.joints['ankle' + n.slice(-1)], S.parts, S.name]; });
+    // (each part's OWN loops by record name ('foot' + side, or a segment's name): the corners are where a neighbor's outline
+    // leaves the shared ring; set per rig by the build or the reuse branch)
+    let nbLoopsOf = () => [];
+    // (a part's neighbors by record name: a segment's `next`, a foot's shin)
+    const nbOf = (nm) => {
+      if (!nm) return [];
+      if (nm.startsWith('foot')) return (r.segments || []).filter((S) => S.next && S.next.includes('foot') && S.name.endsWith(nm.slice(-1))).map((S) => S.name);
+      const S = (r.segments || []).find((U) => U.name === nm);
+      return S ? (S.next || []).map((n) => (n === 'foot' ? 'foot' + nm.slice(-1) : n)) : [];
+    };
+    // ORDER AT THE BORDER RINGS (2026-12-05, the user: the border between two parts is the ring's half IN FRONT, toward the eye):
+    // the region inside a ring's image belongs to the part on the EYE's SIDE of the ring's plane (a ray through it meets the
+    // surface before it crosses the ring), so that part is drawn over its neighbor (both fill the ring's image): its far arc then
+    // lies inside its own body and the seam shown is the near arc. Each pair's depths are moved to their middle, the eye's side
+    // nearer, if they are the other way round; repeated along the leg (a chain: no cycles). (By the parts' own mean depths, a
+    // bent knee was drawn over the thigh and the thigh stopped at the ring's back half.)
+    const ringOrder = (recs) => {
+      const byName = new Map(recs.map((q) => [q.segment || (q.foot ? 'foot' + q.foot : ''), q]));
+      const pairs = [];
+      for (const S of r.segments || []) (S.ends || []).forEach((rn, i) => {
+        const nx = S.next && S.next[i], g = ringOf[rn];
+        if (!nx || !g || !g.u || !g.v) return;
+        const sd = S.name.slice(-1), on = nx === 'foot' ? 'foot' + sd : nx, A = byName.get(S.name), B = byName.get(on);
+        if (!A || !B) return;
+        const n = { x: g.u.y * g.v.z - g.u.z * g.v.y, y: g.u.z * g.v.x - g.u.x * g.v.z, z: g.u.x * g.v.y - g.u.y * g.v.x };
+        const side = (P) => (P.x - g.center.x) * n.x + (P.y - g.center.y) * n.y + (P.z - g.center.z) * n.z;
+        const cA = meanOf3(S.parts), oS = (r.segments || []).find((U) => U.name === on), cB = nx === 'foot' ? r.joints['ankle' + sd] : oS && meanOf3(oS.parts);
+        if (!cA || !cB) return;
+        // (the two parts lie on opposite sides: the side from the center farther off the plane; a straight knee's center is on it)
+        const e = side(camPos), sA = side(cA), sB = side(cB), a = Math.abs(sA) >= Math.abs(sB) ? Math.sign(sA) : -Math.sign(sB);
+        if (!a || Math.abs(e) < 1e-9) return;
+        pairs.push(e * a > 0 ? [A, B] : [B, A]);   // ([front, back])
+      });
+      for (let pass = 0; pass < 8; pass++) {
+        let moved = false;
+        for (const [F, Bk] of pairs) if (F.depth >= Bk.depth) {
+          const m = (F.depth + Bk.depth) / 2, eps = 1e-4 * (Math.abs(m) + 1);
+          F.depth = m - eps; Bk.depth = m + eps; moved = true;
+        }
+        if (!moved) break;
+      }
+    };
     // (its DEPTH in the draw order, as any shape's: the skin's balls' mean depth; the GPU backends place the skin by it)
-    const depthNow = () => {
+    const depthNow = (names = skinNames) => {
       let s = 0, n = 0;
-      for (const nm of skinNames) { const B = ballOf[nm]; if (B) { s += depthOf(B.center); n++; } }
+      for (const nm of names) { const C = names.foot ? ballOf[nm] && ballOf[nm].center : centerOf(nm); if (C) { s += depthOf(C); n++; } }
       return n ? s / n : 0;
     };
     // REUSE (2026-12-02, Debug off): the skin built for an earlier frame (`r.kept`: its loops, texture bands and exempt hulls, and
@@ -1879,29 +2081,42 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
         if (ang * r.kept.turn * fit > MODEL_REUSE_PX) ok = false;
       }
       if (ok) {
+        const from = skeletons.length;
         const K = r.kept, mapL = (L) => { const o = L.map((q) => ({ x: M.a * q.x + M.c * q.y + M.e, y: M.b * q.x + M.d * q.y + M.f })); if (M.flip) o.reverse(); o.tag = L.tag; return o; };
         const sw = Math.sqrt(Math.abs(M.a * M.d - M.b * M.c));
         modelReuse.kept++;
         // (the loops, bands and exempt hulls are mapped only when read (Canvas 2D, tools): the GPU plan maps the kept skin's cached
         // triangles instead (`reuse`, plan.js), with no points made)
         const once = (f) => { let v; return () => v || (v = f()); };
-        const rec = { depth: depthNow(), reuse: { K, M }, nails: [], J: {}, bones: r.bones, lines: [], rings: [], curves: [], sides: [], webbing: [], arcs: [], runs: [], webs: [],
-          shading: shadingNow(once(() => K.exempt.map(mapL))) };
-        const skinL = once(() => K.skin.map(mapL));
-        const texL = once(() => K.textures.map((t) => ({ pts: t.pts.map((q) => ({ x: M.a * q.x + M.c * q.y + M.e, y: M.b * q.x + M.d * q.y + M.f })), widths: t.widths.map((w) => w * sw), color: t.color })));
-        Object.defineProperty(rec, 'skin', { get: skinL, enumerable: true });
-        Object.defineProperty(rec, 'textures', { get: texL, enumerable: true });
-        skeletons.push(rec);
+        { const memo = new Map(), src = new Map([...K.feet.map((G) => ['foot' + G.sd, G]), ...(K.segs || []).map((G) => [G.S.name, G])]);
+          nbLoopsOf = (nm) => { if (!memo.has(nm)) { const G = src.get(nm); memo.set(nm, G ? G.skin.map(mapL) : []); } return memo.get(nm); }; }
+        K.feet.forEach((G, i) => {   // (each FOOT its own record, mapped alike)
+          const skinG = once(() => G.skin.map(mapL));
+          const rec = { ...SEG_EMPTY, foot: G.sd, bones: i ? [] : r.bones, depth: depthNow(footNames[G.sd]), reuse: { K: G, M },
+            shading: K.segs && K.segs.length ? shadingNow(once(() => G.exempt.map(mapL)), footNames[G.sd], [], null, null, footBlendsOf(G.sd), skinG) : shadingNow(once(() => G.exempt.map(mapL)), footNames[G.sd]) };
+          Object.defineProperty(rec, 'skin', { get: skinG, enumerable: true });
+          Object.defineProperty(rec, 'textures', { get: once(() => G.textures.map((t) => ({ pts: t.pts.map((q) => ({ x: M.a * q.x + M.c * q.y + M.e, y: M.b * q.x + M.d * q.y + M.f })), widths: t.widths.map((w) => w * sw), color: t.color }))), enumerable: true });
+          skeletons.push(rec);
+        });
+        for (const G of K.segs || []) {   // (the SEGMENTS, kept with the foot: each its own record, mapped alike)
+          const skinG = once(() => G.skin.map(mapL));
+          const sr = { ...SEG_EMPTY, segment: G.S.name, color: G.S.color, depth: depthNow(G.S.parts), reuse: { K: G, M }, shading: shadingNow(once(() => G.exempt.map(mapL)), G.S.parts, G.S.exempt, G.S.ends, null, segBlendsOf(G.S), skinG) };
+          Object.defineProperty(sr, 'skin', { get: skinG, enumerable: true });
+          skeletons.push(sr);
+        }
+        ringOrder(skeletons.slice(from));
         continue;
       }
     }
     modelReuse.built++;
     for (const S of r.solids || []) {
       if (S.sides) {   // (its named pairs: the side of their own outline facing `away`)
-        for (const { a, b, away, cross, both, bend, round, outside, sweep, proxy } of S.sides) {
+        for (const { a, b, away, cross, both, bend, round, outside, sweep, proxy, innerBend } of S.sides) {
           // (DEBUG ONLY: the blue lines; a BENT side shapes the skin: built while its region is needed; the leg's bent sides, which no
           // skin region uses yet, are debug only)
-          if (!debug.on && (!bend || !need('bend', [a, b]) || !(r.skinBends || (r.skinBends = new Set((r.skin || []).filter((g) => g.bend).map((g) => g.bend.join('|'))))).has(a + '|' + b))) continue;
+          // (a SEGMENT's `between` pair (rig.js SEGMENTS): built always, its sides bound the segment's fill)
+          const segPair = (r.segPairs || (r.segPairs = new Set((r.segments || []).flatMap((S) => S.pieces.filter((P) => P.between).map((P) => P.between.join('|')))))).has(a + '|' + b);
+          if (!debug.on && !segPair && (!bend || !need('bend', [a, b]) || !(r.skinBends || (r.skinBends = new Set((r.skin || []).filter((g) => g.bend).map((g) => g.bend.join('|'))))).has(a + '|' + b))) continue;
           const sw = sweep && sweepOutline(sweep);
           if (sw) for (const pts of sw.runs) { pts.tag = a + '|' + b; bends.push(pts); }
           const A = imOf(a, b), B = imOf(b, a);
@@ -1916,20 +2131,62 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
             // (`clear.toward` projected: the outward normal most along it), the lines wrap the shared contact patch (below))
             const own = (n) => (ballOf[n] && ballOf[n].clear ? ballOf[n] : ringOf[n] && ringOf[n].clear ? ringOf[n] : null);
             const cl = own(a) ? a : own(b) ? b : null, O = cl && own(cl), clr = O && O.clear, Ci = cl && (ims[cl] || ringIms[cl]);
-            const Es = hullSides([A, B]), bd = bend * detailOf[a.slice(-1)];
-            let side = null;
-            if (proxy && bend && clr && clr.patch && ringIms[clr.patch] && Ci) {
-              const c0 = O.center, rr = O.radius, c1 = { x: c0.x + clr.toward.x * rr, y: c0.y + clr.toward.y * rr, z: c0.z + clr.toward.z * rr };
-              if (depthOf(c0) > NEAR && depthOf(c1) > NEAR) {
-                const P0 = projectPoint(c0), P1 = projectPoint(c1);
-                let bs = -Infinity;
-                for (const E of Es) { const v = Math.cos(E.t) * (P1.x - P0.x) + Math.sin(E.t) * (P1.y - P0.y); if (v > bs) { bs = v; side = E; } }
+            // (the foot's DETAIL straightens its lumps' bends as it shrinks; a SEGMENT's pair (the leg) keeps its whole bend: tied to
+            // the foot's size, the leg's curves straightened with Debug off (which always shows the full detail) and its fill with them)
+            const Es = hullSides([A, B]), dk = segPair ? 1 : detailOf[a.slice(-1)], bd = bend * dk;
+            // (`innerBend`: the side facing the OTHER leg (toward -`outward` of the ring that has it, rig.js thighBack) bent by that
+            // instead, so the two thighs' lines don't bulge into each other; blended by how much the side faces that way on screen
+            // (its outward normal . the inward direction's image, over the ring's image size): no switching between views)
+            let bdOf = () => bd;
+            const Ro = innerBend != null && bend && ((ringOf[a] && ringOf[a].outward && ringOf[a]) || (ringOf[b] && ringOf[b].outward && ringOf[b]));
+            const Rim = Ro && ringIms[Ro.name];
+            if (Rim && depthOf(Ro.center) > NEAR) {
+              const o = Ro.outward, rr = Ro.radius, c1 = { x: Ro.center.x - o.x * rr, y: Ro.center.y - o.y * rr, z: Ro.center.z - o.z * rr };
+              if (depthOf(c1) > NEAR) {
+                const P0 = projectPoint(Ro.center), P1 = projectPoint(c1), vx = (P1.x - P0.x) / Rim.a, vy = (P1.y - P0.y) / Rim.a;
+                bdOf = (E) => { const w = Math.max(0, Math.min(1, Math.cos(E.t) * vx + Math.sin(E.t) * vy)); return (bend + (innerBend - bend) * w) * dk; };
               }
             }
+            // (WHICH sides wrap the patch (2026-12-04): those facing the PART'S BACK: W, in the knee's bend plane (no part along its
+            // axis `clear.axis`), square to the part's axis (the pair's centers) on the knee pit's side (`clear.back`); a side takes
+            // the patch when the normal of the plane through the eye along it (`outlineFacing`, as `away`), plus the eye's side
+            // (below), has W > 0: from the front neither (both run to the knee ring), from behind both, from the side the back one. Picking the one side most
+            // along `toward` on screen flickered seen from the front or back (`toward` nearly along the view); the knee's own back
+            // points mostly up the thigh when bent; and any sideways part of W (the thigh's back ring sits outward of the knee)
+            // decided it seen from the front, where the sides' planes barely lean front or back)
+            let viaPatch = () => false;
+            const Pr = clr && clr.patch && ringOf[clr.patch], ea = ballOf[a] || ringOf[a], eb = ballOf[b] || ringOf[b];
+            if (proxy && bend && Pr && ea && eb && clr.back && clr.axis && ringIms[clr.patch] && Ci) {
+              const u = clr.axis, flat = (v) => { const d = v.x * u.x + v.y * u.y + v.z * u.z; return { x: v.x - u.x * d, y: v.y - u.y * d, z: v.z - u.z * d }; };
+              const X = ea.center, Y = eb.center, ax = flat({ x: Y.x - X.x, y: Y.y - X.y, z: Y.z - X.z }), al = Math.hypot(ax.x, ax.y, ax.z) || 1;
+              const wv = flat(clr.back), k = (wv.x * ax.x + wv.y * ax.y + wv.z * ax.z) / (al * al);
+              const w3 = { x: wv.x - ax.x * k, y: wv.y - ax.y * k, z: wv.z - ax.z * k }, c0 = Pr.center;
+              const W0 = projector.toCamera(c0), W1 = projector.toCamera({ x: c0.x + w3.x, y: c0.y + w3.y, z: c0.z + w3.z });
+              const W = { x: W1.x - W0.x, y: W1.y - W0.y, z: W1.z - W0.z };
+              // (+ the EYE's side: V (toward the eye from the patch) . W, both unit: the outline's own facing is nearly 0 seen from
+              // the front or back (its sign then only follows where the leg is on screen), so there the eye decides (front: both
+              // to the knee ring, behind: both through the patch); from the side the facing decides; they change over near 45 degrees)
+              // (measured against the LEG's back, `clear.legBack` (the thigh's), for both parts: the shin's own back turns with it,
+              // and bent far it pointed forward: the calf took the patch seen from the front)
+              const lb = clr.legBack || w3, L1 = projector.toCamera({ x: c0.x + lb.x, y: c0.y + lb.y, z: c0.z + lb.z }), LB = { x: L1.x - W0.x, y: L1.y - W0.y, z: L1.z - W0.z };
+              const wl = Math.hypot(LB.x, LB.y, LB.z) || 1, vl = Math.hypot(W0.x, W0.y, W0.z) || 1, eye = -(W0.x * LB.x + W0.y * LB.y + W0.z * LB.z) / (wl * vl);
+              // (and only where the patch STICKS OUT past the side's direct line (its support at the side's normal beyond the line's):
+              // a patch inside the outline (seen from above, under the thigh) made the line dent in to it, its tangents flipping from
+              // frame to frame; where it just touches the line both routes are the same, so the change cannot snap)
+              const Pim = ringIms[clr.patch];
+              // (2026-12-05: the STICKING OUT alone decides now. With the facing too, a patch past the thigh's line (bent 108, pos
+              // 65, 75, 39, yaw 212, pitch 9) was wrapped by the calf only, the thigh's line passing it by; the facing could also
+              // switch while the patch stuck out (a snap), where the sticking out cannot. W and eye are kept for reference)
+              void W; void eye; void outlineFacing;
+              viaPatch = (E) => ellipseSupport(Pim, E.t) > Math.cos(E.t) * E.p.x + Math.sin(E.t) * E.p.y + 0.25 / fit;
+            }
             const push = (pts) => { pts.tag = a + '|' + b; bends.push(pts); };
+            // (each side's whole drawn PATH, oriented from a's image to b's: the segments' fills follow them (`pairPaths`))
+            const paths = [], cA = A.center, toward = (pts) => { if (!pts.length) return pts; const d0 = Math.hypot(pts[0].x - cA.x, pts[0].y - cA.y), d1 = Math.hypot(pts.at(-1).x - cA.x, pts.at(-1).y - cA.y); return d0 <= d1 ? pts : pts.slice().reverse(); };
+            if (segPair) pairPaths.set(a + '|' + b, paths);
             for (const E of Es) {
-              if (!bend) { sides.push([E.p, E.q, S.name, a, b]); continue; }
-              if (E !== side) { push(bentSide(A, B, E, bd, round)); continue; }
+              if (!bend) { sides.push([E.p, E.q, S.name, a, b]); paths.push(toward([E.p, E.q])); continue; }
+              if (!viaPatch(E)) { const pts = bentSide(A, B, E, bdOf(E), round); push(pts); paths.push(toward(pts)); continue; }
               // (the CONTACT PATCH (rig.js CLEAR, a flat ring shared by both parts): the straight side from the knee ring to it (their
               // common tangent on this side: the normal nearest this side's), then the bent curve from it to the part (their common
               // tangent on this side, bent); the patch's own arc between is its purple outline. Both parts wrap the same patch,
@@ -1939,12 +2196,22 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
               // (ALWAYS through the patch while it exists (no switching back to the knee ring's line): a pair with no common tangent on
               // this side (one image inside the other, or facing away) draws nothing; the patch's and rings' purple outlines go on)
               const E2 = near(hullSides([Ri, Pt])), E3 = near(hullSides([Pt, Ci]));
-              if (E2) sides.push([E2.i === 0 ? E2.p : E2.q, E2.i === 0 ? E2.q : E2.p, S.name, a, b]);
+              if (E2) {
+                sides.push([E2.i === 0 ? E2.p : E2.q, E2.i === 0 ? E2.q : E2.p, S.name, a, b]);
+                const rn = cl === a ? b : a;
+                (patchTouch.get(rn) || patchTouch.set(rn, []).get(rn)).push(E2.i === 0 ? E2.q : E2.p);   // (its end on the patch)
+              }
               if (!E3) continue;
+              {   // (its path: the knee ring's straight run to the patch, then the curve on to the part (the patch's own image fills
+                // the arc between); oriented from the knee ring, then from a)
+                const cur = bentSide(Pt, Ci, E3, bdOf(E), round), cR = Ri.center, oc = (pts) => (Math.hypot(pts[0].x - cR.x, pts[0].y - cR.y) <= Math.hypot(pts.at(-1).x - cR.x, pts.at(-1).y - cR.y) ? pts : pts.slice().reverse());
+                const run = E2 ? oc([E2.p, E2.q]) : [], all = [...run, ...oc(cur.slice())];
+                paths.push(toward(all));
+                push(cur);
+              }
               // (bent at BOTH ends as any bent side: the patch's end turned round the patch, so the curve leaves it tangent to its
               // outline. Edge-on (from the side) the patch's end is a corner and the turned start stays between the contact line and
               // the straight tangent while their angle is at least the bend: the solve puts P there)
-              push(bentSide(Pt, Ci, E3, bd, round));
             }
             continue;
           }
@@ -2324,6 +2591,56 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       for (let k = 0; k < L.length; k++) { const p = L[k], q = L[(k + 1) % L.length]; A += p.x * q.y - q.x * p.y; }
       if (A < 0) L.reverse();
     }
+    // SEGMENTS (rig.js SEGMENTS: the leg's shin, knee and thigh, each filled SEPARATELY): each one's loops, from its pieces (each
+    // loop turned the same way, filled nonzero), drawn as its own skin (depth, shading, fades) after the foot's record
+    const segLoops = [];
+    // (CLOSE UP: a piece whose parts all cross the eye's plane takes stand-ins toward the segment's part farthest in front, else its
+    // neighbors', and theirs (rig.js SEGMENTS `next`): the knee's two rings at the eye, the thigh's top beside it; nothing in front: none)
+    const frontOf = (n) => { const O = ballOf[n] || ringOf[n]; return O ? depthOf(O.center) - O.radius : -Infinity; };
+    const segRef = (S) => {
+      const best = (ns) => ns.reduce((m, n) => (frontOf(n) > (m ? frontOf(m) : 2 * NEAR) ? n : m), null);
+      for (let ring = [S], seen = new Set([S]); ring.length;) {   // (nearest neighbors first, outward along the leg)
+        const b = best(ring.flatMap((T) => T.parts));
+        if (b) return b;
+        ring = ring.flatMap((T) => (T.next || []).map((q) => (r.segments || []).find((U) => U.name === q))).filter((T) => T && !seen.has(T) && seen.add(T));
+      }
+      return null;
+    };
+    const imsTo = (g, ref) => { const m = g.find((n) => (ims[n] || ringIms[n]) && frontOf(n) > 2 * NEAR) || ref; return g.map((n) => imOf(n, m)); };   // (a reference wholly past the stand-ins' depth)
+    for (const S of r.segments || []) {
+      const loops = [], add = (L, tag) => { if (L && L.length > 2) { L.tag = tag; loops.push(L); } };
+      const ref = segRef(S);
+      for (const P of S.pieces) {
+        if (P.hull && P.patchOf) {   // (the rings and where the neighbors' straight runs touch the contact patch: only while they do)
+          const pts = P.hull.flatMap((n) => patchTouch.get(n) || []), es = imsTo(P.hull, ref);
+          // (each image grown by SEAM_GROW canvas px: its edges from the rings to the patch are the thigh's and the calf's own lines,
+          // so it reaches under them, or Canvas 2D showed the background through the two antialiased edges, a hairline (rule 1))
+          const gw = SEAM_GROW / fit, grow = (e) => ({ ...e, a: e.a + gw, b: e.b + gw });
+          if (pts.length && es.every((e) => e)) add(hullLoop([...es, ...pts.map((q) => ({ center: q, a: 1e-6, b: 1e-6, angle: 0 }))].map(grow)), 'hull ' + P.hull.join(' ') + ' patch');
+        } else if (P.hull) { const es = imsTo(P.hull, ref); if (es.every((e) => e)) add(hullLoop(es), 'hull ' + P.hull.join(' ')); }
+        else if (P.between) {
+          const es = imsTo(P.between, ref), ps = pairPaths.get(P.between.join('|'));
+          if (!es.every((e) => e)) continue;
+          if (ps && ps.length === 2 && ps[0].length > 1 && ps[1].length > 1) {
+            add(hullLoop([es[0]]), 'part ' + P.between[0]); add(hullLoop([es[1]]), 'part ' + P.between[1]);
+            add([...ps[0], ...ps[1].slice().reverse()], 'between ' + P.between.join(' '));
+          } else add(hullLoop(es), 'hull ' + P.between.join(' '));   // (no two sides: one image inside the other)
+        } else if (P.patch) {
+          const O = ballOf[P.patch] || ringOf[P.patch], pn = O && O.clear && O.clear.patch;
+          if (pn && ringIms[pn]) add(hullLoop([ringIms[pn]]), 'patch ' + pn);
+        } else if (P.sweep) {
+          const Sd = (r.solids || []).find((q) => q.name === P.sweep), rs = Sd && Sd.sides && Sd.sides[0] && Sd.sides[0].sweep;
+          if (rs && rs.every((g) => depthOf(g.center) - g.radius > NEAR)) add(hullLoop(rs.map((g) => projectedCircleEllipse(g.center, g.radius, g, projectPoint))), 'sweep ' + P.sweep);
+          else if (rs) { const es = imsTo(S.ends || [], ref); if (es.length && es.every((e) => e)) add(hullLoop(es), 'sweep ' + P.sweep + ' near'); }
+        }
+      }
+      for (const L of loops) {
+        let A = 0;
+        for (let k = 0; k < L.length; k++) { const p = L[k], q = L[(k + 1) % L.length]; A += p.x * q.y - q.x * p.y; }
+        if (A < 0) L.reverse();
+      }
+      segLoops.push({ S, loops });
+    }
     // NAILS (rig.js NAIL / NAILS): per toe the visible nail: two straight 3D EDGES (from its start on the cone from the neck ball
     // to the tip ball, to the free edge's ends on the tip ball) and the FREE EDGE, a screen parabola between those ends through
     // the projected middle point; green Debug lines and darker-skin TEXTURE LINES, each kept where its band lies inside the toe
@@ -2381,7 +2698,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
         if (g > 0) {
           const pts = [], widths = [];
           for (let k = 0; k <= 8; k++) { const q = projectPoint(pt(sa + ((sb2 - sa) * k) / 8).p); pts.push(q); widths.push(N.line.width * g * q.scale); }
-          textures.push({ pts, widths, color: N.line.color, on: ims[N.toe] });
+          textures.push({ pts, widths, color: N.line.color, on: ims[N.toe], sd: N.toe.slice(-1) });
         }
       }
       // the FREE EDGE: the curve's parameter t stands for the angle psi = -w + 2 w t round the free edge's circle on the tip ball.
@@ -2411,13 +2728,31 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
           nails.push(pts);
           if (g > 0) {   // (the TEXTURE LINE: the same curve, each sample's width from its own 3D point)
             const widths = pts.map((_, k) => { const S = at3(lo + (hi - lo) * (k / n)); return front(S) ? N.line.width * g * projectPoint(S).scale : 0; });
-            textures.push({ pts, widths, color: N.line.color, on: ims[N.toe] });   // (on: the outline it lies in, for tools)
+            textures.push({ pts, widths, color: N.line.color, on: ims[N.toe], sd: N.toe.slice(-1) });   // (on: the outline it lies in, for tools)
           }
         }
       }
     }
     // (shading and depth: shadingNow / depthNow, above)
-    const shading = shadingNow(null), depth = depthNow();
+    // (the NEIGHBORS' fills for the fades' outline: a segment's `next` segments whole, the foot's pieces touching a shared ring; the
+    // foot takes the shins' (its hull stand-ins only without segments))
+    const loopsOf = new Map(segLoops.map(({ S, loops }) => [S.name, loops]));
+    // (the foot's REAR on that side (the ankle, heel, lumps and the leg border's pieces): the shin's continuation, so near the leg
+    // border the shin and the foot measure their fades against the same outline (only the pieces naming the ring left the heel and
+    // the malleoli out: the two parts' bands ran apart at the ankle); not the forefoot and toes, which cross the shin on screen)
+    const footRear = (sd) => skin.filter((L) => L.tag && L.tag.split(' ').some((n) => n.endsWith(sd) && /^(ankle|heel|malleolus|legBorder)/.test(n)));
+    const nextOf = (S) => (S.next || []).flatMap((n) => (n === 'foot' ? footRear(S.name.slice(-1)) : loopsOf.get(n) || []));
+    // (EACH FOOT its own part: its pieces by the side their tag names, its neighbor that side's shin only)
+    const sideOf = (L) => { const m = (L.tag || '').split(/[ |]/).find((n) => /[LR]$/.test(n)); return m ? m.slice(-1) : 'L'; };
+    nbLoopsOf = (nm) => (nm.startsWith('foot') ? skin.filter((L) => sideOf(L) === nm.slice(-1)) : loopsOf.get(nm) || []);
+    const feet = ['L', 'R'].map((sd) => {
+      const names = footNames[sd], shin = segLoops.filter(({ S }) => S.name.endsWith(sd) && (S.next || []).includes('foot')).flatMap(({ loops }) => loops);
+      const hulls = ((r.shading && r.shading.exempt) || []).filter((g) => g.every((n) => !/[LR]$/.test(n) || n.endsWith(sd)));
+      const fsk = skin.filter((L) => sideOf(L) === sd);
+      return { sd, skin: fsk, textures: textures.filter((t) => (t.sd || 'L') === sd), depth: depthNow(names),
+        shading: segLoops.length ? shadingNow(null, names, [], null, [...shin, ...footExtOf(sd)], footBlendsOf(sd), fsk) : shadingNow(null, names, hulls) };
+    });
+    const segRecs = segLoops.filter(({ loops }) => loops.length).map(({ S, loops }) => ({ S, loops, shading: shadingNow(null, S.parts, S.exempt, S.ends, [...nextOf(S), ...segExtOf(S)], segBlendsOf(S), loops), depth: depthNow(S.parts) }));
     // (KEPT for reuse: only when every ball and ring considered has its own image (no stand-ins at the eye's plane, which are not
     // affine); `turn`: with texture lines, the toes' size on screen (design px) their cut ends move by per radian the view turns)
     if (!debug.on) {
@@ -2430,10 +2765,17 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       let turn = 0;
       if (textures.length) for (const sd of ['L', 'R']) if (!lodOf[sd] && footPx[sd] < Infinity) turn = Math.max(turn, (0.35 * footPx[sd]) / fit);
       const snap = (o) => { const s = {}; for (const k in o) { const e = o[k]; s[k] = { cx: e.center.x, cy: e.center.y, a: e.a, b: e.b, angle: e.angle }; } return s; };
-      r.kept = { ok: full, ims: snap(ims), rings: snap(ringIms), detail: { ...detailOf }, minimal: { ...minOf }, skin, textures: textures.map((t) => ({ pts: t.pts.map((q) => ({ x: q.x, y: q.y })), widths: t.widths.slice(), color: t.color })),
-        exempt: shading ? shading.exempt : [], shaded: !!shading, view: { c: vc, x: vx / vl, y: vy / vl, z: vz / vl }, turn };
+      r.kept = { ok: full, ims: snap(ims), rings: snap(ringIms), detail: { ...detailOf }, minimal: { ...minOf },
+        feet: feet.map((f) => ({ sd: f.sd, skin: f.skin, textures: f.textures.map((t) => ({ pts: t.pts.map((q) => ({ x: q.x, y: q.y })), widths: t.widths.slice(), color: t.color })), exempt: f.shading ? f.shading.exempt : [] })),
+        shaded: !!feet[0].shading, view: { c: vc, x: vx / vl, y: vy / vl, z: vz / vl }, turn,
+        segs: segRecs.map(({ S, loops, shading: sh }) => ({ S, skin: loops, textures: [], exempt: sh ? sh.exempt : [] })) };
     } else r.kept = null;
-    skeletons.push({ depth, skin, nails, textures, shading, J: debug.on ? onScreen(r.joints) : {}, bones: r.bones, lines: debug.on ? boneLines(r.joints, r.bones) : [], rings: [...Object.values(ringIms), ...Object.values(ims)], curves, sides, webbing: [...webbing, ...bends], arcs, runs, webs: webLines });
+    // (the first foot's record carries the rig's debug lines)
+    const from = skeletons.length;
+    for (const f of feet.slice(1)) skeletons.push({ ...SEG_EMPTY, foot: f.sd, depth: f.depth, skin: f.skin, textures: f.textures, shading: f.shading });
+    skeletons.push({ foot: feet[0].sd, depth: feet[0].depth, skin: feet[0].skin, nails, textures: feet[0].textures, shading: feet[0].shading, J: debug.on ? onScreen(r.joints) : {}, bones: r.bones, lines: debug.on ? boneLines(r.joints, r.bones) : [], rings: [...Object.values(ringIms), ...Object.values(ims)], curves, sides, webbing: [...webbing, ...bends], arcs, runs, webs: webLines });
+    for (const { S, loops, shading: sh, depth: dp } of segRecs) skeletons.push({ ...SEG_EMPTY, segment: S.name, color: S.color, depth: dp, skin: loops, shading: sh });
+    ringOrder(skeletons.slice(from));
   }
   return { t0, t1, fit, view, darkMode, shapes, shadows, stats, frameNo, projectPoint, camPos, forward: basis.forward, skeletons,
     pixelGround, basis, persp: projector.persp, casters, field: terrain && terrain.F, lamps,
@@ -2565,23 +2907,46 @@ const loopsPath = (loops) => { const P = new Path2D(); for (const L of loops) { 
 //   and blurred in the same step (leaving the blurred inner shadow), drawn scaled up (bilinear);
 // - without fades (Light off, or no DOM): the skin is filled straight on the frame.
 const FADE_SIGMA_PX = 3, FADE_MAX_SCALE = 0.5, FADE_MIN_PX = 2, FADE_FULL_PX = 3;
-let fadeMask = null, fadeLayer = null, skinLayer = null;
+// (the RING CROSS-FADE: its band, times the larger fade thickness; skipped while the ring's fade is within this share of the part's)
+const SEAM_GROW = 0.75, RING_BLEND = 2.5, RING_SAME = 0.04;
+// (a border ring's straight continuation added to the fades' outline, body heights: past the fade's offset and blur at any size)
+const RING_EXT = 0.06;
+// (a SEGMENT's record (rig.js SEGMENTS) carries no Debug lines, nails or textures of its own)
+const SEG_EMPTY = { nails: [], textures: [], J: {}, bones: [], lines: [], rings: [], curves: [], sides: [], webbing: [], arcs: [], runs: [], webs: [] };
+let fadeMask = null, fadeLayer = null, skinLayer = null, fadeAcc = null, fadeTmp = null;
 // What a skin draws, shared by every backend (k: device px per design px): its fill color, its texture bands (loops, colors), the
 // outline its fades are measured against (the skin plus `exempt`), and its FADES { sigma, dx, dy (device px), color, alpha }.
 export function skinParts(sk, k, gpu = false) {
-  const S = sk.shading, tone = (c) => (S ? mixHex(shadeOf(c), litOf(c), S.level) : c);
+  const S = sk.shading, tone = (c) => (S ? mixHex(shadeOf(c), litOf(c), S.level) : c), base = sk.color || SKIN;   // (a segment may wear its own color)
   const textures = [];
   // (gpu with a REUSED skin (`sk.reuse`): the colors only, in the kept bands' order; plan.js maps their cached triangles)
   if (gpu && sk.reuse) { for (const t of sk.reuse.K.textures) if (t.pts.length >= 2) textures.push({ color: tone(t.color) }); }
   else for (const { pts, widths, color } of sk.textures || []) if (pts.length >= 2) textures.push({ loop: bandLoop(pts, widths), color: tone(color) });
-  const fades = !S || !(k > 0) ? [] : [[S.dark, 1, shadeOf(SKIN)], [S.light, -1, litOf(SKIN)]].map(([th, sg, color]) => {
+  // (a fade under FADE_MIN_PX shows nothing but costs its whole pass: skipped, and faded in by opacity up to FADE_FULL_PX so it
+  // does not pop)
+  const one = (F, th, sg) => {
     const t = th * k, sigma = t / 2;   // (thickness, device px)
-    // (a fade under FADE_MIN_PX shows nothing but costs its whole pass: skipped, and faded in by opacity up to FADE_FULL_PX so it
-    // does not pop)
     const u = Math.max(0, Math.min(1, (t - FADE_MIN_PX) / (FADE_FULL_PX - FADE_MIN_PX)));
-    return { on: u > 0, alpha: u * u * (3 - 2 * u), sigma, dx: S.dir.x * S.sin * t * sg, dy: S.dir.y * S.sin * t * sg, color };
+    return { on: u > 0, alpha: u * u * (3 - 2 * u), sigma, dx: F.dir.x * F.sin * t * sg, dy: F.dir.y * F.sin * t * sg };
+  };
+  const fades = !S || !(k > 0) ? [] : [['dark', 1, shadeOf(base)], ['light', -1, litOf(base)]].map(([key, sg, color]) => {
+    const f = { ...one(S, S[key], sg), color };
+    // (the RING CROSS-FADES (shadingNow `rings`): each ring's own fade, and its band: weight w = clamp(1 - s, 0, 1), s = (p - ring)
+    // . u / D in design px, the part's own fade weighted 1 - the sum)
+    if (f.on && S.rings) f.rings = S.rings.map((R) => ({ ...one(R, R[key], sg), x: R.x, y: R.y, ux: R.ux, uy: R.uy, D: R.D }));
+    // (the CORNERS (shadingNow `spots`): the neighbor's fade radiating from its point: alpha = alpha0 / (1 + exp(1.702 (r + k)
+    // / sigma)), r the distance from it (design px), k its offset along the corner's outward normal (the logistic stands in for
+    // the blurred edge's 1 - Phi), combined by the LARGER with the part's own after the rings)
+    if (f.on && S.spots) f.spots = S.spots.map((P) => {
+      const th = P[key], sd2 = th / 2, o = key === 'dark' ? P.offDark : P.offLight;
+      const u = Math.max(0, Math.min(1, (th * k - FADE_MIN_PX) / (FADE_FULL_PX - FADE_MIN_PX)));
+      return sd2 > 0 ? { x: P.x, y: P.y, inv: 1 / sd2, ks: ((P.nx * o.x + P.ny * o.y) * sg) / sd2, alpha: u * u * (3 - 2 * u) * P.w } : null;
+    }).filter((P) => P && P.alpha > 0);
+    return f;
   }).filter((f) => f.on);
-  return { color: tone(SKIN), textures, exempt: S && !(gpu && sk.reuse) ? S.exempt : [], fades };
+  // (a segment's tone GRADIENT (shadingNow `grad`): its two end colors, linear between (design px))
+  const g = S && S.grad, grad = g ? { x0: g.x0, y0: g.y0, x1: g.x1, y1: g.y1, c0: mixHex(shadeOf(base), litOf(base), g.l0), c1: mixHex(shadeOf(base), litOf(base), g.l1) } : null;
+  return { color: tone(base), grad, textures, exempt: S && !(gpu && sk.reuse) ? S.exempt : [], fades };
 }
 const scratchCanvas = (c, w, h) => { if (!c) c = document.createElement('canvas'); if (c.width < w || c.height < h) { c.width = Math.max(c.width, w); c.height = Math.max(c.height, h); } return c; };
 function drawSkin(ctx, sk) {
@@ -2591,7 +2956,9 @@ function drawSkin(ctx, sk) {
   const k = T ? Math.hypot(T.a, T.b) : 0;
   const parts = skinParts(sk, k), fades = parts.fades;
   const paintSkin = (c) => {   // (the fill and its texture lines, on c in design space)
-    c.fillStyle = parts.color;
+    const G = parts.grad;
+    if (G) { const lg = c.createLinearGradient(G.x0, G.y0, G.x1, G.y1); lg.addColorStop(0, G.c0); lg.addColorStop(1, G.c1); c.fillStyle = lg; }
+    else c.fillStyle = parts.color;
     c.fill(skinPath);
     for (const { loop, color } of parts.textures) { c.fillStyle = color; c.fill(loopsPath([loop])); }
   };
@@ -2612,7 +2979,7 @@ function drawSkin(ctx, sk) {
   L.globalCompositeOperation = 'source-atop';   // (the fades only where the layer has skin: no clip)
   L.imageSmoothingEnabled = true;
   let maskScale = -1, exemptPath = null;
-  for (const { sigma, dx, dy, color, alpha } of fades) {
+  for (const { sigma, dx, dy, color, alpha, rings, spots } of fades) {
     const sc = Math.min(FADE_MAX_SCALE, FADE_SIGMA_PX / sigma), sw = Math.max(1, Math.ceil(bw * sc)), sh = Math.max(1, Math.ceil(bh * sc));
     fadeMask = scratchCanvas(fadeMask, sw, sh); fadeLayer = scratchCanvas(fadeLayer, sw, sh);
     const m = fadeMask.getContext('2d'), f = fadeLayer.getContext('2d');
@@ -2627,13 +2994,57 @@ function drawSkin(ctx, sk) {
       maskScale = sc;
     }
     // (the color minus the BLURRED mask, moved: erasing with a blurred mask leaves the blurred inner shadow in one step)
-    f.setTransform(1, 0, 0, 1, 0, 0); f.globalCompositeOperation = 'source-over'; f.filter = 'none';
-    f.clearRect(0, 0, sw + 1, sh + 1);
-    f.fillStyle = color; f.fillRect(0, 0, sw, sh);
-    f.globalCompositeOperation = 'destination-out';
-    f.filter = `blur(${(sigma * sc).toFixed(2)}px)`;
-    f.drawImage(fadeMask, 0, 0, sw, sh, dx * sc, dy * sc, sw, sh);
-    f.filter = 'none'; f.globalCompositeOperation = 'source-over';
+    const render = (g, sg, ddx, ddy) => {
+      g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = 'source-over'; g.filter = 'none'; g.globalAlpha = 1;
+      g.clearRect(0, 0, sw + 1, sh + 1);
+      g.fillStyle = color; g.fillRect(0, 0, sw, sh);
+      g.globalCompositeOperation = 'destination-out';
+      g.filter = `blur(${(sg * sc).toFixed(2)}px)`;
+      g.drawImage(fadeMask, 0, 0, sw, sh, ddx * sc, ddy * sc, sw, sh);
+      g.filter = 'none'; g.globalCompositeOperation = 'source-over';
+    };
+    render(f, sigma, dx, dy);
+    if ((rings && rings.length) || (spots && spots.length)) {
+      // (RING CROSS-FADES: per ring the sum so far times 1 - its weight plus its fade times its weight ('lighter': the same color,
+      // so the premultiplied sum is the exact mix), then put on the skin once: source-over passes would overlap)
+      fadeAcc = scratchCanvas(fadeAcc, sw, sh); fadeTmp = scratchCanvas(fadeTmp, sw, sh);
+      const A = fadeAcc.getContext('2d', { willReadFrequently: true }), Tm = fadeTmp.getContext('2d');
+      // (a ring's band as a linear gradient in this layer's px, opaque at the ring, clear one band in (padded beyond))
+      const band = (g, R) => {
+        const X = (T.a * R.x + T.c * R.y + T.e - bx) * sc, Y = (T.b * R.x + T.d * R.y + T.f - by) * sc;
+        const ex = R.x + R.ux * R.D, ey = R.y + R.uy * R.D, X1 = (T.a * ex + T.c * ey + T.e - bx) * sc, Y1 = (T.b * ex + T.d * ey + T.f - by) * sc;
+        const gr = g.createLinearGradient(X, Y, X1, Y1); gr.addColorStop(0, 'rgba(0,0,0,1)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
+        return gr;
+      };
+      A.setTransform(1, 0, 0, 1, 0, 0); A.globalCompositeOperation = 'source-over'; A.globalAlpha = 1; A.filter = 'none';
+      A.clearRect(0, 0, sw + 1, sh + 1);
+      A.globalAlpha = alpha; A.drawImage(fadeLayer, 0, 0); A.globalAlpha = 1;
+      // (in turn, as the GPU shader: a = mix(a, ring's, w) per ring, so overlapping bands never add up past one)
+      for (const R of rings || []) {
+        A.globalCompositeOperation = 'destination-out'; A.fillStyle = band(A, R); A.fillRect(0, 0, sw, sh);
+        if (!R.on) continue;
+        render(Tm, R.sigma, R.dx, R.dy);
+        Tm.globalCompositeOperation = 'destination-in'; Tm.fillStyle = band(Tm, R); Tm.fillRect(0, 0, sw, sh); Tm.globalCompositeOperation = 'source-over';
+        A.globalCompositeOperation = 'lighter'; A.globalAlpha = R.alpha; A.drawImage(fadeTmp, 0, 0); A.globalAlpha = 1;
+      }
+      // (the CORNERS, after the rings, as the shader: a = max(a, corner's), per pixel on the small fade layer: no composite
+      // operation keeps the larger of two alphas)
+      if (spots && spots.length) {
+        const D = A.getImageData(0, 0, sw, sh), px = D.data, rgb = parseInt(color.slice(1), 16), cr = (rgb >> 16) & 255, cg = (rgb >> 8) & 255, cb = rgb & 255;
+        const det = T.a * T.d - T.b * T.c, ia = T.d / det, ib = -T.b / det, ic = -T.c / det, id = T.a / det;
+        for (let Y = 0; Y < sh; Y++) for (let X = 0; X < sw; X++) {
+          const ux = (X + 0.5) / sc + bx - T.e, uy = (Y + 0.5) / sc + by - T.f, dx2 = ia * ux + ic * uy, dy2 = ib * ux + id * uy;
+          let v = 0;
+          for (const P of spots) { const z = 1.702 * (Math.hypot(dx2 - P.x, dy2 - P.y) * P.inv + P.ks); if (z < 30) v = Math.max(v, P.alpha / (1 + Math.exp(z))); }
+          const o = (Y * sw + X) * 4, a0 = px[o + 3] / 255;
+          if (v > a0) { px[o] = cr; px[o + 1] = cg; px[o + 2] = cb; px[o + 3] = Math.round(v * 255); }
+        }
+        A.putImageData(D, 0, 0);
+      }
+      A.globalCompositeOperation = 'source-over';
+      L.drawImage(fadeAcc, 0, 0, sw, sh, 0, 0, bw, bh);
+      continue;
+    }
     L.globalAlpha = alpha;
     L.drawImage(fadeLayer, 0, 0, sw, sh, 0, 0, bw, bh);
     L.globalAlpha = 1;
@@ -2649,7 +3060,7 @@ function drawSkin(ctx, sk) {
 function drawOverlay(ctx, F) {
   const { fit, view, darkMode, shapes } = F;
   if (F.skeletons && F.skeletons.length) {   // the figures' skeletons (temporary): red bones, joints as dots, over everything
-    if (skinFill.on && !F.skinDrawn) for (const sk of F.skeletons) if (sk.skin && sk.skin.length) drawSkin(ctx, sk);   // (unless the GPU backend drew them: F.skinDrawn)   // (under every line; the Fill button)
+    if (skinFill.on && !F.skinDrawn) for (const sk of F.skeletons.filter((q) => q.skin && q.skin.length).sort((a, b) => b.depth - a.depth)) drawSkin(ctx, sk);   // (farthest first: the leg's segments)   // (unless the GPU backend drew them: F.skinDrawn)   // (under every line; the Fill button)
     ctx.strokeStyle = ctx.fillStyle = '#ff0000'; ctx.lineWidth = 1.5 / fit; ctx.lineCap = 'round';
     if (debug.on) for (const { J, lines } of F.skeletons) {   // (the red skeleton: with Debug only, 2026-12-02)
       ctx.beginPath();
@@ -2677,6 +3088,21 @@ function drawOverlay(ctx, F) {
     ctx.beginPath();
     for (const { nails } of F.skeletons) if (nails) for (const pts of nails) { ctx.moveTo(pts[0].x, pts[0].y); for (const q of pts) ctx.lineTo(q.x, q.y); }
     ctx.stroke();
+    {   // TEMPORARY (2026-12-05, tuning the corner fades): each CORNER (shading.spots) as a green circle centered on it, radius
+      // the width of the fade it radiates (the larger of the dark and the light fade's); a dot at the corner
+      const all = F.skeletons.flatMap((q) => (q.shading && q.shading.spots) || []), spots = [];
+      for (const P of all) {   // (ONE circle per corner: the parts on both sides of it each radiate the other's; the larger shown)
+        const R = Math.max(P.dark, P.light), o = spots.find((Q) => Math.hypot(Q.x - P.x, Q.y - P.y) < 10 / fit);
+        if (!o) spots.push({ x: P.x, y: P.y, R }); else o.R = Math.max(o.R, R);
+      }
+      if (spots.length) {
+        ctx.strokeStyle = ctx.fillStyle = '#39ff14';
+        ctx.beginPath();
+        for (const P of spots) { ctx.moveTo(P.x + P.R, P.y); ctx.arc(P.x, P.y, P.R, 0, Math.PI * 2); }
+        ctx.stroke();
+        for (const P of spots) { ctx.beginPath(); ctx.arc(P.x, P.y, 2.5 / fit, 0, Math.PI * 2); ctx.fill(); }
+      }
+    }
     ctx.strokeStyle = '#39ff14';   // (the OUTLINES: bright green, dashed, a little thicker: the lines to render with)
     ctx.lineWidth = 2.5 / fit;
     ctx.setLineDash([6 / fit, 4 / fit]);
