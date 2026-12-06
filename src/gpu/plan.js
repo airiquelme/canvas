@@ -13,7 +13,7 @@ import { skinFill } from '../config.js';
 // skin's own stencil sampling its tile (shifted): no 2D canvas, a few draw calls per fade.
 export const gpuSkins = { on: true };   // (off: the skins are left to the 2D overlay, as before 2026-12-02; for comparisons)
 export const ATLAS = 2048;
-export const FADE_RINGS = 2, FADE_SPOTS = 4, FADE_STRIDE = 10 + 7 * FADE_RINGS + 4 * FADE_SPOTS + 4;   // (+ per CORNER (illusionRender.js skinParts `spots`): [x, y, 1 / sigma, offset term], then the four alphas)   // (ring cross-fades per fade box; floats per fade vertex)   // the atlas' size (texels, square)
+export const FADE_STRIDE = 10;
 const FADE_TILE_SIGMA = 3;
 // a list of loops ([{x, y}, ...], design px) as fan triangles [x, y, 0, 0, 0] and their box
 function loopTris(loops) {
@@ -74,8 +74,7 @@ let BAND = new Uint8Array(256), L0 = new Int32Array(256), L1 = new Int32Array(25
 //   fills: [{ tris, boxes }], crescents: [{ shapes, moved, movedBoxes, boxes }], shadows: [{ hosts, shape, box, allBox }],
 //   each a [first, end) vertex range of its sink.
 export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (skins: the backend draws the skins, fades included)
-  // (fSink: fade boxes [x, y, z, r, g, b, a, S, ox, oy] + per RING CROSS-FADE (up to FADE_RINGS) [S, ox, oy, la, lb, lc, alpha]:
-  // its tile's map, its band's line (s = la x + lb y + lc, design px; weight clamp(1 - s, 0, 1)) and its alpha (0: none))
+  // (fSink: fade boxes [x, y, z, r, g, b, a, S, ox, oy]: S, ox, oy its tile's map)
   const sSink = new Sink(5), cSink = new Sink(8), fSink = new Sink(FADE_STRIDE);
   // PER-PIXEL GROUND (F.pixelGround, webgl2.js): GDATA_STRIDE floats per ground piece this frame, its view ray's terms against its
   // patch's sheet curve (local coordinates, from the eye, in double precision here: h(t) = a2(D) t^2 + (gx Dx + gz Dz) t + h(eye)):
@@ -144,41 +143,24 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
     } else f.set(t, o);
     sSink.n += nv;
   };
-  // (`grad` { x0, y0, x1, y1, c0, c1 }: a LINEAR GRADIENT (a skin segment's tone, illusionRender.js skinParts): each corner its own
-  // color, the gradient's value there; a linear function is interpolated exactly across the box (past the ends it runs on, where
-  // Canvas 2D pads: only the end caps, mostly under the neighbor part))
-  const pushBox = (b, z, rgb, a = 1, gid = -1, grad = null) => {
+  const pushBox = (b, z, rgb, a = 1, gid = -1) => {
     cSink.reserve(6);
     const c = cSink.f;
     let q = cSink.n * 8;
     const x0 = b[0], y0 = b[1], x1 = b[2], y1 = b[3];
     const P = [x0, y0, x1, y0, x0, y1, x0, y1, x1, y0, x1, y1];
-    let g0 = null, g1 = null, gx = 0, gy = 0, gl = 0;
-    if (grad) { g0 = rgbOf(grad.c0); g1 = rgbOf(grad.c1); gx = grad.x1 - grad.x0; gy = grad.y1 - grad.y0; gl = gx * gx + gy * gy || 1; }
     for (let i = 0; i < 12; i += 2) {
-      c[q] = P[i]; c[q + 1] = P[i + 1]; c[q + 2] = z;
-      if (g0) { const t = ((P[i] - grad.x0) * gx + (P[i + 1] - grad.y0) * gy) / gl; c[q + 3] = g0[0] + (g1[0] - g0[0]) * t; c[q + 4] = g0[1] + (g1[1] - g0[1]) * t; c[q + 5] = g0[2] + (g1[2] - g0[2]) * t; }
-      else { c[q + 3] = rgb[0]; c[q + 4] = rgb[1]; c[q + 5] = rgb[2]; }
-      c[q + 6] = a; c[q + 7] = gid; q += 8;
+      c[q] = P[i]; c[q + 1] = P[i + 1]; c[q + 2] = z; c[q + 3] = rgb[0]; c[q + 4] = rgb[1]; c[q + 5] = rgb[2]; c[q + 6] = a; c[q + 7] = gid; q += 8;
     }
     cSink.n += 6;
   };
-  const pushFade = (b, z, rgb, a, m, rings = null, spots = null) => {
+  const pushFade = (b, z, rgb, a, m) => {
     fSink.reserve(6);
     const c = fSink.f;
     let q = fSink.n * FADE_STRIDE;
     const P = [b[0], b[1], b[2], b[1], b[0], b[3], b[0], b[3], b[2], b[1], b[2], b[3]];
     for (let i = 0; i < 12; i += 2) {
       c[q] = P[i]; c[q + 1] = P[i + 1]; c[q + 2] = z; c[q + 3] = rgb[0]; c[q + 4] = rgb[1]; c[q + 5] = rgb[2]; c[q + 6] = a; c[q + 7] = m[0]; c[q + 8] = m[1]; c[q + 9] = m[2];
-      for (let j = 0; j < FADE_RINGS; j++) {
-        const o = q + 10 + j * 7, R = rings && rings[j];
-        if (R && R.map) { c[o] = R.map[0]; c[o + 1] = R.map[1]; c[o + 2] = R.map[2]; c[o + 3] = R.ux / R.D; c[o + 4] = R.uy / R.D; c[o + 5] = -(R.x * R.ux + R.y * R.uy) / R.D; c[o + 6] = R.on ? R.alpha : 0; }
-        else for (let e = 0; e < 7; e++) c[o + e] = 0;
-      }
-      for (let j = 0; j < FADE_SPOTS; j++) {
-        const P = spots && spots[j], o = q + 10 + 7 * FADE_RINGS + 4 * j, oa = q + 10 + 7 * FADE_RINGS + 4 * FADE_SPOTS + j;
-        if (P) { c[o] = P.x; c[o + 1] = P.y; c[o + 2] = P.inv; c[o + 3] = P.ks; c[oa] = P.alpha; } else c[o] = c[o + 1] = c[o + 2] = c[o + 3] = c[oa] = 0;
-      }
       q += FADE_STRIDE;
     }
     fSink.n += 6;
@@ -266,11 +248,11 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
         T = mapTris(K.tris, R.M); TX = K.texTris.map((t) => mapTris(t, R.M));
         XT = P.fades.length && K.exTris ? mapTris(K.exTris, R.M) : null;
       } else T = loopTris(sk.skin);
-      entries.push({ kind: 0, p: { fill: P.color, grad: P.grad }, T, gid: -1 });
+      entries.push({ kind: 0, p: { fill: P.color }, T, gid: -1 });
       P.textures.forEach(({ loop, color }, i) => entries.push({ kind: 0, p: { fill: color }, T: TX ? TX[i] : loopTris([loop]), gid: -1 }));
       if (P.fades.length) {
         const X = R ? XT : P.exempt.length ? loopTris(P.exempt) : null;
-        for (const f of P.fades) entries.push({ kind: 3, T, X, f });
+        for (const f of P.fades) entries.push(f.mask ? { kind: 3, T, X: loopTris(f.mask), noSkin: true, f } : { kind: 3, T, X, f });
       }
     };
     F.shapes.forEach((s, si) => {
@@ -333,7 +315,7 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
     const fills = fillGroups.map((list) => {
       const G = {};
       G.tris = range(sSink, () => { for (const k of list) pushTris(entries[k].T.tris, entries[k].p.M); });
-      G.boxes = range(cSink, () => { for (const k of list) pushBox(entries[k].box, zOf(k), rgbOf(entries[k].p.fill), entries[k].p.alpha ?? 1, entries[k].gid, entries[k].p.grad); });
+      G.boxes = range(cSink, () => { for (const k of list) pushBox(entries[k].box, zOf(k), rgbOf(entries[k].p.fill), entries[k].p.alpha ?? 1, entries[k].gid); });
       return G;
     });
     const crescents = cresGroups.map((list) => {
@@ -350,8 +332,7 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
     const fit = F.fit, tiles = [];
     for (const k of fadeList) {
       const E = entries[k];
-      // (its own fade, and each RING CROSS-FADE's (illusionRender.js skinParts `rings`): a tile each, the same mask, its own blur)
-      for (const f of [E.f, ...(E.f.rings || []).slice(0, FADE_RINGS).filter((R) => R.on)]) {
+      for (const f of [E.f]) {
         const pad = (3 * f.sigma + Math.abs(f.dx) + Math.abs(f.dy) + 2) / fit;   // (design px)
         const b = E.T.box, x0 = Math.max(b[0] - pad, view.x0 - pad), y0 = Math.max(b[1] - pad, view.y0 - pad);
         const x1 = Math.min(b[2] + pad, view.x1 + pad), y1 = Math.min(b[3] + pad, view.y1 + pad);
@@ -371,7 +352,7 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
     }
     const masks = tiles.map((t) => {
       const M = { tile: [t.tx, t.ty, t.tw, t.th], xf: [t.S, t.tx + 1 - t.S * t.x0, t.ty + 1 - t.S * t.y0], sigma: t.sigmaT };
-      M.skin = range(sSink, () => pushTris(t.E.T.tris, null));
+      M.skin = range(sSink, () => { if (!t.E.noSkin) pushTris(t.E.T.tris, null); });
       M.exempt = range(sSink, () => { if (t.E.X) pushTris(t.E.X.tris, null); });
       const f = t.f, ddx = f.dx / fit, ddy = f.dy / fit;   // (the sample point: the fragment moved back by the offset)
       f.map = [t.S, M.xf[1] - t.S * ddx, M.xf[2] - t.S * ddy];
@@ -381,7 +362,7 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
     const fades = fadeGroups.map((list) => {
       const G = {};
       G.tris = range(sSink, () => { for (const k of list) pushTris(entries[k].T.tris, null); });
-      G.boxes = range(fSink, () => { for (const k of list) { const E = entries[k]; if (E.map) pushFade(E.box, zOf(k), rgbOf(E.f.color), E.f.alpha, E.map, E.f.rings && E.f.rings.filter((R) => R.on), E.f.spots); } });
+      G.boxes = range(fSink, () => { for (const k of list) { const E = entries[k]; if (E.map) pushFade(E.box, zOf(k), rgbOf(E.f.color), E.f.alpha, E.map); } });
       return G;
     });
     // GROUND UNDERLAY: a band UNDER_PX canvas px wide along each ground piece's inner sides (not its contour, ci 4) in its color, at

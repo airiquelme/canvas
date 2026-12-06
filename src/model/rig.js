@@ -195,7 +195,8 @@ export const SOLIDS = [
   // the THIGH (PLACEHOLDER, debug lines, 2026-12-03): its border under the hip (`thighBorder`) joined to the knee's UPPER RING
   // `kneeAbove`, both sides
   // (2026-12-03: from the thigh's BACK ring `thighBack`, both sides curved OUTWARD; the border ring stays, drawn, the hip's border)
-  { name: 'thigh', balls: [], rings: ['thighBorder', 'thighBack', 'kneeAbove'], mirror: true, sides: [
+  // (2026-12-06: thighBorder taken out: the thigh's lines start at thighBack only)
+  { name: 'thigh', balls: [], rings: ['thighBack', 'kneeAbove'], mirror: true, sides: [
     // (`innerBend` -7: the side facing the other thigh curved LESS (2026-12-04): at -20, and down to -10, the two thighs' inner
     // lines crossed; -7 leaves them about 3 mm apart from the front and back (straight: the rings' 6.6 mm gap)
     { a: 'thighBack', b: 'kneeAbove', both: true, bend: THIGH_BEND, innerBend: -7, round: LUMP_ROUND, proxy: true }] },
@@ -288,25 +289,25 @@ export const SKIN_HULLS = [
 //   where they wrap it), closed across each end, plus both parts' own images (the pair's hull when it has no two sides);
 // - { patch: part }: the knee's CONTACT PATCH of that part (rig.js CLEAR, `clear.patch`), while there is one;
 // - { sweep: solid }: the hull of that solid's SWEEP rings (the knee: its outline is their hull).
-// - { hull, patchOf: part }: the hull of those rings and the points where the neighbors' sides, wrapping that part's contact
-//   patch, run straight from each ring to it (the knee, 2026-12-05): the region those lines and the rings enclose. The sweep's
-//   hull stops at the straight line between the rings on the pit side, which left a gap there, bent and seen close; the hull
-//   with the WHOLE patch (tried first) reached far into the thigh and the calf.
-// `parts`: what its depth and its fades' size and offset are taken from (their centers); `ends`: its two border rings, its tone a
-// GRADIENT between them (each ring's tone shared by both parts it parts: smooth across it). `next`: its NEIGHBORS across its
-// rings (segments, or 'foot'): their FILLS (the foot's: its pieces touching the shared ring) are added to the outline its fades
-// are measured against, so near a ring both parts measure against the same outline and the fades meet (hulls standing in for
-// the neighbors missed their bulges: the fades ended abruptly at the rings). `exempt`: the hulls past its border rings (the neighbors'),
-// added to the outline its fades are measured against: a border ring is no edge, so it takes no fade. `color`: SKIN unless set.
+// - { pit: [ringA, ringB] }: the KNEE PIT's gap, per side where the thigh's and the calf's lines wrap the contact patch: the quad
+//   of their straight runs from each ring to the patch, closed by the line between the rings (the sweep's hull stops there: a gap,
+//   bent and seen close). The thigh and the shin both fill it (2026-12-06, the user: the knee is its two rings and the lines
+//   joining them only; the knee's own hull with the runs' ends (2026-12-05) reached up the thigh, bent 160 seen from the front).
+// `parts`: what its depth, its tone and its fades' size and offset are taken from (their centers); `ends`: its two border rings.
+// `next`: its NEIGHBORS across its rings (segments, or 'foot'), for the draw order at the rings (illusionRender.js ringOrder).
+// Each part is shaded as if the others did not exist (2026-12-06, the user: the smoothing across the rings was removed, to be
+// designed again). `color`: SKIN unless set.
 export const SEGMENTS = [
   { name: 'shin', parts: ['legBorder', 'kneeBelow', 'calf'], ends: ['legBorder', 'kneeBelow'], mirror: true,
-    pieces: [{ hull: ['legBorder', 'kneeBelow'] }, { between: ['calf', 'kneeBelow'] }, { between: ['calf', 'legBorder'] }, { patch: 'calf' }],
-    next: ['foot', 'knee'], exempt: [] },
-  { name: 'knee', parts: ['kneeBelow', 'kneeAbove'], ends: ['kneeBelow', 'kneeAbove'], mirror: true, pieces: [{ sweep: 'knee' }, { hull: ['kneeBelow', 'kneeAbove'], patchOf: 'calf' }],
-    next: ['shin', 'thigh'], exempt: [] },
-  { name: 'thigh', parts: ['thighBorder', 'thighBack', 'kneeAbove'], ends: ['kneeAbove', 'thighBorder'], mirror: true,
-    pieces: [{ between: ['thighBack', 'kneeAbove'] }, { hull: ['thighBorder', 'thighBack'] }, { patch: 'thighBack' }],
-    next: ['knee'], exempt: [['thighBorder', 'hip']] },
+    pieces: [{ hull: ['legBorder', 'kneeBelow'] }, { between: ['calf', 'kneeBelow'] }, { between: ['calf', 'legBorder'] }, { patch: 'calf' }, { pit: ['kneeAbove', 'kneeBelow'] }],
+    next: ['foot', 'knee'] },
+  { name: 'knee', parts: ['kneeBelow', 'kneeAbove'], ends: ['kneeBelow', 'kneeAbove'], mirror: true, pieces: [{ sweep: 'knee' }],
+    next: ['shin', 'thigh'] },
+  // (its top border is `thighBack`, the ring the knee's squish shapes (2026-12-06, the user); `thighBorder`, the placeholder ring
+  // on the hip ball's cone, is no part of it any more)
+  { name: 'thigh', parts: ['thighBack', 'kneeAbove'], ends: ['kneeAbove', 'thighBack'], mirror: true,
+    pieces: [{ between: ['thighBack', 'kneeAbove'] }, { patch: 'thighBack' }, { pit: ['kneeAbove', 'kneeBelow'] }],
+    next: ['knee'] },
 ];
 
 // NAILS (texture: optical-illusion lines on the skin, not 3D objects; Debug lines green, rendered as texture lines). Per toe the
@@ -341,10 +342,8 @@ export const NAILS = [1, 2, 3, 4, 5].map((i) => ({ toe: 'toe' + i, neck: neckOf(
 //   between V and L) (so it sits on the far side; all round when the sun is straight behind);
 // - a LIGHT FADE inside the outline on the side toward the light: `light` sin(angle) body heights thick (none with the sun behind
 //   the eye or behind the object, the most from the side);
-// real sizes: they shrink with distance like the object. EXEMPT edges: `exempt` hulls (balls and rings) are added to the outline
-// the fades are measured against, never drawn: the leg border ring's edge is no true edge (the leg will join there), so the shin
-// above it (border ring + knee) takes the fades off that edge.
-export const SHADING = { dark: 0.02, light: 0.012, exempt: [['legBorder', 'kneeBelow']] };
+// real sizes: they shrink with distance like the object.
+export const SHADING = { dark: 0.02, light: 0.012 };
 
 // SKIN DETAIL BY SIZE ON SCREEN (2026-12-02, the user: the full foot is for close ups only; most feet are seen far or tiny). The
 // foot's length on screen (canvas px) sets its DETAIL d (smoothstep): 1 from SKIN_DETAIL.full up, 0 under SKIN_DETAIL.simple.
@@ -824,8 +823,7 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
   const skinOut = skin.flatMap((S) => (S.mirror ? ['L', 'R'] : ['']).map((k) => (S.hull ? S.hull.map((n) => n + k) : S.poly ? { poly: S.poly.map((n) => n + k) } : S.crossRegion ? { crossRegion: S.crossRegion.map((n) => n + k) }
     : { bend: S.bend.map((n) => n + k), via: S.via + k })));
   const nailsOut = nails.flatMap((N) => (N.mirror ? ['L', 'R'] : ['']).map((k) => ({ toe: N.toe + k, neck: N.neck + k, guide: guides[N.guide + k], ...NAIL, length: N.length * height, width: N.width, line: NAIL.line && { width: NAIL.line.width * height, color: NAIL.line.color } })));
-  const shadingOut = shading && { dark: shading.dark * height, light: shading.light * height,
-    exempt: shading.exempt.flatMap((g) => ['L', 'R'].map((k) => g.map((n) => n + k))) };   // (the exempt hulls are per side)
+  const shadingOut = shading && { dark: shading.dark * height, light: shading.light * height };
   // (pose: the ankle's turns as placed (clamped); yaw: the body's facing; both for the skin table's lookup)
   const ank = rig.find((j) => j.name === 'ankle'), turnOf = (n) => { const T = ank && (ank.turns || []).find((t) => t.name === n); return T ? Math.max(T.range[0], Math.min(T.range[1], (pose.ankle && pose.ankle[n]) || 0)) : 0; };
   const side = (g, k) => g.map((n) => (typeof n === 'string' ? n + k : n.point ? { point: n.point + k } : { from: n.from + k, to: n.to + k, zero: !!n.zero }));
@@ -833,20 +831,18 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
   const keep = (list, kind) => list.map((g, gi) => { const P = PRUNED.get(kind + gi); return P ? g.filter((n) => !P.has(typeof n === 'string' ? n : n.to || n.point)) : g; });
   const lodG = keep(SKIN_LOD, 'lod'), growG = keep(SKIN_GROW, 'grow');
   const skinLod = { L: lodG.map((g) => side(g, 'L')), R: lodG.map((g) => side(g, 'R')), grow: { L: growG.map((g) => side(g, 'L')), R: growG.map((g) => side(g, 'R')) }, ...SKIN_DETAIL };
-  // (lodBalls: every ball the simple skin uses, its hulls, the lumps' bent regions and the fades' exempt hulls: the renderer
+  // (lodBalls: every ball the simple skin uses, its hulls, the lumps' bent regions: the renderer
   // projects only these on a foot drawn simple)
   const lodBalls = new Set([...skinLod.L, ...skinLod.R].flat().filter((n) => typeof n === 'string'));
   for (const g of skinOut) if (g.bend) { g.bend.forEach((n) => lodBalls.add(n)); lodBalls.add(g.via); }
-  if (shadingOut) for (const g of shadingOut.exempt) g.forEach((n) => lodBalls.add(n));
-  // (the SEGMENTS, per side: pieces, parts and exempt hulls with the side's names; `pairs`: the `between` pairs, whose sides the
+  // (the SEGMENTS, per side: pieces and parts with the side's names; `pairs`: the `between` pairs, whose sides the
   // renderer builds even with Debug off; their balls are projected on any foot, simple or minimal)
   const sfx = (L, k) => L.map((n) => n + k);
   const segmentsOut = segments.flatMap((S) => (S.mirror ? ['L', 'R'] : ['']).map((k) => ({ name: S.name + k, color: S.color, parts: sfx(S.parts, k), ends: S.ends && sfx(S.ends, k),
     next: (S.next || []).map((n) => (n === 'foot' ? n : n + k)),
-    pieces: S.pieces.map((P) => (P.hull ? { hull: sfx(P.hull, k), ...(P.patchOf ? { patchOf: P.patchOf + k } : {}) } : P.between ? { between: sfx(P.between, k) } : P.patch ? { patch: P.patch + k } : { sweep: P.sweep + k })),
-    exempt: S.exempt.map((g) => sfx(g, k)) })));
+    pieces: S.pieces.map((P) => (P.pit ? { pit: sfx(P.pit, k) } : P.hull ? { hull: sfx(P.hull, k) } : P.between ? { between: sfx(P.between, k) } : P.patch ? { patch: P.patch + k } : { sweep: P.sweep + k })) })));
   const segBalls = new Set();
-  for (const S of segmentsOut) { S.parts.forEach((n) => segBalls.add(n)); S.exempt.flat().forEach((n) => segBalls.add(n)); for (const P of S.pieces) (P.hull || P.between || [P.patch]).forEach((n) => n && segBalls.add(n)); }
+  for (const S of segmentsOut) { S.parts.forEach((n) => segBalls.add(n)); for (const P of S.pieces) (P.hull || P.between || [P.patch]).forEach((n) => n && segBalls.add(n)); }
   segBalls.forEach((n) => lodBalls.add(n));
   // (MINIMAL: per side the fore ellipsoid { center, axes: [[unit, semi-axis] x 3] }, each simple ball's target, the hulls)
   const ballBy = {};
@@ -878,7 +874,7 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
     for (const n in SKIN_MINIMAL.to) to[n + k] = SKIN_MINIMAL.to[n] + k;
     minimal.to[k] = to;
     minimal.hulls[k] = SKIN_MINIMAL.hulls.map((g) => g.map((n) => n + k));
-    minimal.balls[k] = new Set([...SKIN_MINIMAL.balls.map((n) => n + k), ...(shadingOut ? shadingOut.exempt.flat().filter((n) => n.endsWith(k)) : []), ...[...segBalls].filter((n) => n.endsWith(k))]);
+    minimal.balls[k] = new Set([...SKIN_MINIMAL.balls.map((n) => n + k), ...[...segBalls].filter((n) => n.endsWith(k))]);
   }
   return { minimal, lodBalls, joints, bones, rings: placed, balls, solids: solidsOut, outlines: outs, skin: skinOut, skinLod, nails: nailsOut, shading: shadingOut, segments: segmentsOut,
     pose: { flex: turnOf('flex'), tilt: turnOf('tilt') }, yaw, height };

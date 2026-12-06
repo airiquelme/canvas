@@ -126,30 +126,13 @@ struct COut { @builtin(position) pos: vec4f, @location(0) rgba: vec4f, @location
 // by the fade's offset; map: tile texel = S p + o, design px p)
 @group(1) @binding(0) var atlasT: texture_2d<f32>;
 @group(1) @binding(1) var atlasS: sampler;
-// (RING CROSS-FADES: up to two more tiles, weighted along their bands' lines, as webgl2.js FADE_FS)
-struct AOut { @builtin(position) pos: vec4f, @location(0) rgba: vec4f, @location(1) @interpolate(flat) map: vec3f,
-  @location(2) @interpolate(flat) m1: vec3f, @location(3) @interpolate(flat) l1: vec4f, @location(4) @interpolate(flat) m2: vec3f, @location(5) @interpolate(flat) l2: vec4f,
-  @location(6) @interpolate(flat) s1: vec4f, @location(7) @interpolate(flat) s2: vec4f, @location(8) @interpolate(flat) s3: vec4f, @location(9) @interpolate(flat) s4: vec4f,
-  @location(10) @interpolate(flat) sa: vec4f };
-@vertex fn vsFade(@location(0) pz: vec3f, @location(2) rgba: vec4f, @location(3) map: vec3f,
-  @location(4) m1: vec3f, @location(5) l1: vec4f, @location(6) m2: vec3f, @location(7) l2: vec4f,
-  @location(8) s1: vec4f, @location(9) s2: vec4f, @location(10) s3: vec4f, @location(11) s4: vec4f, @location(12) sa: vec4f) -> AOut {
-  var o: AOut; o.pos = clip(pz.xy, pz.z * 0.5 + 0.5); o.rgba = rgba; o.map = map; o.m1 = m1; o.l1 = l1; o.m2 = m2; o.l2 = l2;
-  o.s1 = s1; o.s2 = s2; o.s3 = s3; o.s4 = s4; o.sa = sa; return o;
+struct AOut { @builtin(position) pos: vec4f, @location(0) rgba: vec4f, @location(1) @interpolate(flat) map: vec3f };
+@vertex fn vsFade(@location(0) pz: vec3f, @location(2) rgba: vec4f, @location(3) map: vec3f) -> AOut {
+  var o: AOut; o.pos = clip(pz.xy, pz.z * 0.5 + 0.5); o.rgba = rgba; o.map = map; return o;
 }
-// (a CORNER (illusionRender.js skinParts spots): the neighbor's fade radiating from its point, the larger kept, as webgl2.js)
-fn spot(a: f32, s: vec4f, al: f32, dp: vec2f) -> f32 {
-  if (al <= 0.0) { return a; }
-  return max(a, al / (1.0 + exp(min(60.0, 1.702 * (length(dp - s.xy) * s.z + s.w)))));
-}
-fn tileAt(m: vec3f, dp: vec2f) -> f32 { let t = m.x * dp + m.yz; return textureSampleLevel(atlasT, atlasS, t / ${ATLAS}.0, 0.0).r; }
 @fragment fn fsFade(i: AOut) -> @location(0) vec4f {
-  let dp = (i.pos.xy - u.xf.yz) / u.xf.x;
-  var a = i.rgba.a * (1.0 - tileAt(i.map, dp));
-  if (i.m1.x > 0.0) { let w = clamp(1.0 - dot(i.l1.xyz, vec3f(dp, 1.0)), 0.0, 1.0); a = mix(a, i.l1.w * (1.0 - tileAt(i.m1, dp)), w); }
-  if (i.m2.x > 0.0) { let w = clamp(1.0 - dot(i.l2.xyz, vec3f(dp, 1.0)), 0.0, 1.0); a = mix(a, i.l2.w * (1.0 - tileAt(i.m2, dp)), w); }
-  a = spot(a, i.s1, i.sa.x, dp); a = spot(a, i.s2, i.sa.y, dp); a = spot(a, i.s3, i.sa.z, dp); a = spot(a, i.s4, i.sa.w, dp);
-  return vec4f(i.rgba.rgb, a);
+  let t = i.map.x * (i.pos.xy - u.xf.yz) / u.xf.x + i.map.yz;
+  return vec4f(i.rgba.rgb, i.rgba.a * (1.0 - textureSampleLevel(atlasT, atlasS, t / ${ATLAS}.0, 0.0).r));
 }
 
 struct KOut { @builtin(position) pos: vec4f, @location(0) ndc: vec2f };
@@ -303,9 +286,7 @@ export async function createWebGPU(canvas, { preserveDrawingBuffer = false } = {
   // FADES: the main pass' fade pipeline (group 1: the atlas, linear), and the atlas' own pipelines (r8unorm, one sample)
   const fadeLayout = device.createBindGroupLayout({ entries: [
     { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} }, { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} }] });
-  const fadeVB = [{ arrayStride: FADE_STRIDE * 4, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 2, offset: 12, format: 'float32x4' }, { shaderLocation: 3, offset: 28, format: 'float32x3' },
-    { shaderLocation: 4, offset: 40, format: 'float32x3' }, { shaderLocation: 5, offset: 52, format: 'float32x4' }, { shaderLocation: 6, offset: 68, format: 'float32x3' }, { shaderLocation: 7, offset: 80, format: 'float32x4' },
-    ...[0, 1, 2, 3, 4].map((j) => ({ shaderLocation: 8 + j, offset: 96 + 16 * j, format: 'float32x4' }))] }];
+  const fadeVB = [{ arrayStride: FADE_STRIDE * 4, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 2, offset: 12, format: 'float32x4' }, { shaderLocation: 3, offset: 28, format: 'float32x3' }] }];
   const fadePipe = device.createRenderPipeline({
     layout: device.createPipelineLayout({ bindGroupLayouts: [layout, fadeLayout] }),
     vertex: { module, entryPoint: 'vsFade', buffers: fadeVB },

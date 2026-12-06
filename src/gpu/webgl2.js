@@ -191,38 +191,24 @@ void main() {
   }
   color = vec4(s / w, 0.0, 0.0, 1.0);
 }`;
-// (RING CROSS-FADES (plan.js FADE_RINGS): up to two more tiles, each weighted w = clamp(1 - s, 0, 1) along its band's line, the
-// own fade by 1 - the sum: one exact mix of the alphas, then blended once)
 const FADE_VS = `#version 300 es
-in vec3 pz; in vec4 rgba; in vec3 map; in vec3 m1; in vec4 l1; in vec3 m2; in vec4 l2; in vec4 s1; in vec4 s2; in vec4 s3; in vec4 s4; in vec4 sa;
+in vec3 pz; in vec4 rgba; in vec3 map;
 uniform vec4 xf; uniform vec2 size;
-out vec4 v_rgba; flat out vec3 v_map; flat out vec3 v_m1; flat out vec4 v_l1; flat out vec3 v_m2; flat out vec4 v_l2;
-flat out vec4 v_s1; flat out vec4 v_s2; flat out vec4 v_s3; flat out vec4 v_s4; flat out vec4 v_sa;
+out vec4 v_rgba; flat out vec3 v_map;
 void main() {
   vec2 p = vec2(xf.x * pz.x + xf.y, xf.x * pz.y + xf.z);
   gl_Position = vec4(p.x / size.x * 2.0 - 1.0, 1.0 - p.y / size.y * 2.0, pz.z, 1.0);
-  v_rgba = rgba; v_map = map; v_m1 = m1; v_l1 = l1; v_m2 = m2; v_l2 = l2;
-  v_s1 = s1; v_s2 = s2; v_s3 = s3; v_s4 = s4; v_sa = sa;
+  v_rgba = rgba; v_map = map;
 }`;
 const FADE_FS = `#version 300 es
 precision highp float;
-in vec4 v_rgba; flat in vec3 v_map; flat in vec3 v_m1; flat in vec4 v_l1; flat in vec3 v_m2; flat in vec4 v_l2;
-flat in vec4 v_s1; flat in vec4 v_s2; flat in vec4 v_s3; flat in vec4 v_s4; flat in vec4 v_sa; out vec4 color;
+in vec4 v_rgba; flat in vec3 v_map; out vec4 color;
 uniform vec4 xf; uniform vec2 size; uniform sampler2D mask; uniform float atlas;
-float tileAt(vec3 m, vec2 dp) { vec2 t = m.x * dp + m.yz; return texture(mask, vec2(t.x / atlas, 1.0 - t.y / atlas)).r; }
-// (a CORNER (illusionRender.js skinParts spots): the neighbor's fade radiating from its point, the larger kept)
-float spot(float a, vec4 s, float al, vec2 dp) {
-  if (al <= 0.0) return a;
-  return max(a, al / (1.0 + exp(min(60.0, 1.702 * (length(dp - s.xy) * s.z + s.w)))));
-}
 void main() {
   vec2 fc = vec2(gl_FragCoord.x, size.y - gl_FragCoord.y);
   vec2 dp = (fc - xf.yz) / xf.x;                 // design px
-  float a = v_rgba.a * (1.0 - tileAt(v_map, dp)); // its tile's texels (y down), the offset folded in
-  if (v_m1.x > 0.0) { float w = clamp(1.0 - dot(v_l1.xyz, vec3(dp, 1.0)), 0.0, 1.0); a = mix(a, v_l1.w * (1.0 - tileAt(v_m1, dp)), w); }
-  if (v_m2.x > 0.0) { float w = clamp(1.0 - dot(v_l2.xyz, vec3(dp, 1.0)), 0.0, 1.0); a = mix(a, v_l2.w * (1.0 - tileAt(v_m2, dp)), w); }
-  a = spot(a, v_s1, v_sa.x, dp); a = spot(a, v_s2, v_sa.y, dp); a = spot(a, v_s3, v_sa.z, dp); a = spot(a, v_s4, v_sa.w, dp);
-  color = vec4(v_rgba.rgb, a);
+  vec2 t = v_map.x * dp + v_map.yz;              // its tile's texels (y down), the offset folded in
+  color = vec4(v_rgba.rgb, v_rgba.a * (1.0 - texture(mask, vec2(t.x / atlas, 1.0 - t.y / atlas)).r));
 }`;
 
 function program(gl, vs, fs) {
@@ -291,9 +277,6 @@ export function createWebGL2(canvas, { preserveDrawingBuffer = false } = {}) {
   {
     const st = FADE_STRIDE * 4, at = (n, k, off) => { const l = fadeP.attr(n); if (l >= 0) { gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, k, gl.FLOAT, false, st, off); } };
     at('pz', 3, 0); at('rgba', 4, 12); at('map', 3, 28);
-    at('m1', 3, 40); at('l1', 4, 52); at('m2', 3, 68); at('l2', 4, 80);
-    for (let j = 0; j < 4; j++) at('s' + (j + 1), 4, 96 + 16 * j);
-    at('sa', 4, 160);
   }
   const qVao = gl.createVertexArray();
   gl.bindVertexArray(qVao);
