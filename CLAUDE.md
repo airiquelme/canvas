@@ -128,13 +128,38 @@ that fraction of its parent's turns; precomputeRig ignores turns that move a pru
   own depth, tone, fades from its own center; `r.kept.feet` per side (the
   first foot's record carries the debug lines). Before, both feet were one record: one fade size and direction from a point
   between them, one tone, one depth, and the left ankle's blend band reached the right foot.
-  The KNEE is ONLY its two rings and the lines joining them (the sweep; 2026-12-06, the user). The KNEE PIT's gap (where the
-  thigh's and the calf's sides wrap the contact patch they run from each knee ring to the patch, but the sweep's hull stops at the
-  straight line between the rings: a triangle of background showed there, bent ~110 seen close from above) is a `pit` piece of
-  the THIGH and the SHIN (illusionRender.js `patchTouch`: per side the quad of the two straight runs' ends on the rings and on the
-  patch; both fill it, the part in front shows). Tried and dropped: the knee's hull with the whole patch (poked out past the rings,
-  bent 128), then with the runs' ends (reached up the thigh, bent 160 seen from the front). The quad is
-  grown by SEAM_GROW (0.75 canvas px) so it reaches under the neighbors' coincident lines (Canvas 2D hairline).
+  The KNEE is ONLY its two rings and the lines joining them (the sweep; 2026-12-06, the user). The KNEE PIT (where the thigh's
+  and the calf's sides wrap the contact patch, the sweep's hull stops at the straight line between the rings) is filled by each
+  part's `patch` piece: the HULL of its own knee ring and the patch (2026-12-06), whose sides are exactly its straight runs from
+  the ring to the patch, so each part reaches its own lines with nothing from the other. REMOVED the same day: `pit` quads between
+  the thigh's and the shin's runs, filled by both: each needed the other part's runs, which a CHART job builds apart (in the shin's
+  job the thigh's ring may not be in front), and every fallback (made-up runs, the other line's ring end) drew wedges of the other
+  part's tone or gaps at some view. Tried and dropped before: the knee's hull with the whole patch (poked out past the rings, bent
+  128), then with the runs' ends (reached up the thigh, bent 160 seen from the front).
+  THE PATCH HAS ONE OWNER (2026-12-06, the user: both parts filled the patch's image, so which showed there flickered with their
+  draw order; parts must not overlap so the order never matters): the part on the EYE's side of the patch's plane (illusionRender.js
+  `ownsPatch`, as the border rings' order). The other stops on the patch's arc facing it: its `patch` piece is the hull of its knee
+  ring and the patch MINUS the patch's image (the patch's arc on the hull replaced by its other arc, `innerArc`), and its paths
+  through the patch go round that arc instead of across it. Of the patch image's two arcs between the same ends, the one on the
+  patch's arc FACING THE EYE (`frontShare`: projected samples of the 3D ring, its outward in-plane normal toward the eye, as the
+  border rings); picked by which arc's middle lay nearer the middle of the two parts' centers on screen, the thigh took the far arc
+  (bent 106, pos -42, 145, -32, yaw -315, pitch -62). Debug draws the patches as the border rings: solid front arc, dashed back.
+  THE PATCH'S IMAGE IS CUT OUT OF EVERY CONVEX PIECE of the part not owning it (2026-12-06, bent 109, pos -49, 148, 3, yaw -2,
+  pitch -58: the thigh's knee ring image overlapped the patch's, so the thigh, filling its ring's whole image, covered the patch
+  and ended on its ring's far arc). Every piece is a hull of WHOLE images, so its outline follows whichever arc lies outermost on
+  screen, far arcs included; nothing picks them, only cuts keep parts apart. `convexMinusEllipse` (illusionRender.js: exact edge /
+  ellipse crossings, the ellipse's own arcs inside, a loop holding its center halved first; the cut shrunk by 0.1 px so the patch
+  piece's shared arc is not ON it); `between` pieces are left alone (their paths go round the patch; the general polygon boolean,
+  geometry.js `subtractPolygon`, traced the patch as a loop of its own when a path ran within 0.1 px of the cut). OPEN: the thigh's
+  knee ring image reaching past the patch into the shin (bent 107, pos -40, 138, -5, yaw 0, pitch -55, right knee: a thigh wedge).
+  A THREE-PART PAIR'S FILL IS ITS OUTLINE (2026-12-06, illusionRender.js `pairOutline`): each edge of the hull of knee ring, part
+  and patch as its drawn line (direct side, curve to the patch, run), consecutive lines joined round the image they meet on (its
+  hull arc; the patch's eye-facing arc for the part not owning it). The `between` fill of exactly two paths fell back to the pair's
+  hull whenever there were more: the patch, wider on screen than the calf, stuck out past it twice, three patch - calf edges, every
+  curve unfilled (bent 128, pos -43, 165, -1, yaw -6, pitch -55, zoom 1.35). Pairs without a patch keep the two paths. The owner changes only seen edge-on (the image a line). A side
+  through the patch takes as its run the RING - PATCH EDGE OF THE SAME THREE-PART OUTLINE (its neighbor at the patch) when there is
+  one: by the normal alone (within RUN_SAME) a run 65 degrees off was missed (bent 122, pos -39, 150, 30, yaw -45, pitch -52), the
+  path began on the patch and the thigh's fill closed with a chord from its knee ring across the patch, on no drawn line.
   ORDER AT THE BORDER RINGS (2026-12-05, the user: the border between two parts is the ring's half IN FRONT, toward the eye;
   illusionRender.js `ringOrder`): the region inside a ring's image belongs to the part on the EYE's SIDE of the ring's plane (a
   ray through it meets the surface before crossing the ring), so that part is drawn over its neighbor (both fill the ring's
@@ -179,8 +204,11 @@ that fraction of its parent's turns; precomputeRig ignores turns that move a pru
   it needs 3D carriers (the thigh's bulge is only bent screen lines).
 - THIGH (SOLIDS `thigh`): thighBack - kneeAbove, both sides curved OUTWARD (`THIGH_BEND` -20, `proxy`): fuller above, tapering in.
   The side facing the OTHER thigh curves LESS (`innerBend` -7, 2026-12-04; illusionRender.js `bdOf`; passed through the mirrored
-  copy in placeRig): its bend blends from `bend` to `innerBend` by how much the side's outward normal points along the image of
-  the ring's inward direction (-`outward`), so it never switches between views. Measured from the front / back (knee 0 and 150):
+  copy in placeRig): its bend blends from `bend` to `innerBend` by how much the side's plane through the eye (`outlineFacing`) faces
+  the ring's inward direction (-`outward`) IN 3D, so it never switches between views (2026-12-06: measured on screen, the inward
+  radius's image over the ring image's long semi-axis, it fell from 0.60 to 0.14 as the eye, just under the thigh's top ring, tilted
+  from pitch -30 to -45 (bent 47, pos -43, 121, -2, yaw 1): that image grew from 717 to 5840 px and the inner sides bulged into
+  each other). Measured from the front / back (knee 0 and 150):
   at -20 and -10 the two thighs' inner lines cross, -8 leaves 2 mm, -7 about 3 mm, 0 (straight) the rings' 6.6 mm gap.
 - KNEE: no ball (removed 2026-12-03); FLEX -5..160 about the side axis through its center. Two HINGED rings (`hinge` + `front`,
   `hingedRing`: an ellipse from the hinge H (its back) to the front F, `width` 0.028 across): `kneeAbove` (front `kneeFrontThigh`,
@@ -214,7 +242,17 @@ that fraction of its parent's turns; precomputeRig ignores turns that move a pru
   facing could also switch while the patch stuck out (a snap). THEN (2026-12-06) the sticking out AND the side facing the leg's back in 3D (outlineFacing . W > 0,
   no eye term): by the sticking out alone the thigh's OUTER line took the patch seen from above (bent 160, pos 44, 84, 29, yaw
   192, pitch 33). A side through the patch also needs a common tangent of the patch and the part on it, else it is the direct
-  side (bent 152: the calf's curve was drawn but its fill fell back to the pair's hull). Tried first: the one side most along `toward` on screen (flickered from the front and
+  side (bent 152: the calf's curve was drawn but its fill fell back to the pair's hull). THREE-PART SIDES (2026-12-06, bent 131 seen from above, pos -32, 183,
+-11, yaw 1, pitch -69: gaps, no calf line on one side): the sides are now the edges of the hull of the knee ring, the part and the
+patch (illusionRender.js `patchOn`): ring - part a direct side; patch - part through the patch (the ring's run, then the curve),
+unless it faces the leg's front and the pair has a direct side there; ring - patch the run alone when the part is hidden. The facing
+is against the part's own back OR the LEG's back (`clear.legBack`, the same for both parts): by the own back alone the thigh routed
+a side the shin did not (then a knee pit quad was missing), by the leg's back alone the calf reached the patch in far fewer views (134 -> 16
+of 72 at bent 131). Before, the pair's own two sides were each routed: with the knee ring inside the calf on one side both lay on the other,
+both went through the patch (one fill a sliver), and where the patch stuck out past the calf nothing was drawn. A knee ring's run to the
+patch is drawn whenever it is an edge of the three-part outline (it was only when the part was hidden: the shin's line was missing
+there and the thigh cut the shin). DEBUG: each part's outline dashed in its own color (`PART_DASH`, `unionOutline`: the union of its
+fill pieces; foot yellow, shin cyan, knee magenta, thigh orange). Tried first: the one side most along `toward` on screen (flickered from the front and
   back), the facing alone (from the front the outline's planes barely lean front or back: its sign followed where the leg sat on
   screen), the shin's own back for the eye term (bent far it points forward: the calf took the patch from the front).
 
@@ -224,11 +262,37 @@ ends, its contour by marching squares (offset lines folded: w is about the ring'
 narrowed by BORDER_SIGMA, w = BORDER_BAND sigma: the border line fully green, the parts' tones hidden there: SEAMLESS). The blur
 falls off alike in every direction (the user: skin leaving the border diagonally must be green too). Tried and dropped: square
 ends (cut along the edges), the skin within w along the leg (the ring moved -w / +w, their front arcs joined: straight along the
-leg only, and its far edge lay about on the ring's drawn back arc). The contour's cells only find the loops: each is resampled
+leg only, and its far edge lay about on the ring's drawn back arc). Each contour segment's direction comes from the cell's CORNERS (the line through its two edges' middles; 2026-12-06: a sample beside the
+segment fell on the wrong side where the contour passed through a grid node, the loop broke into pieces and the thigh's top band
+flickered with the camera; random arcs: 85 -> 3 of 4000 bands with stray loops, the rest real holes or undersampled hairline bands). The contour's cells only find the loops: each is resampled
 and snapped onto the exact distance w (smooth, not polygonal). COLOR (2026-12-06): between two parts of the same base color the
 MEAN of their flat tones (each by its own light / eye angle, not their fades), so the border shows one color and each part fades
-from it into its own tone; different base colors keep the green for now. The parts' dark / light EDGE fades are not adjusted at the
+from it into its own tone; different base colors keep the green for now. A PART'S BANDS DO NOT OVERLAP (2026-12-06): each is only the skin nearer its own front arc than the part's
+other border arcs (`distanceLoops`' `others`, cut along the bisector, not snapped there). A PART COLLAPSING ON SCREEN (`settle`): per
+segment with two colored borders, the two bands' colors move to their mean as the front arcs come together (0 on one line, full from
+2 w apart, smooth): at bent 47, pos -43, 121, -2, yaw 1, pitch -40 the knee's two front arcs lay on one line, the knee hidden, and the
+thigh (in the thigh - knee mean) met the shin (in the knee - shin mean) with a seam of half their difference. The parts' dark / light EDGE fades are not adjusted at the
 border (2026-12-06, the user: the mismatch is barely visible; perhaps later, as a "high definition" setting only).
+
+## LEG DETAIL TIERS (model scene, 2026-12-06; rig.js `SEG_DETAIL`, SEGMENTS `grow` / `simple` / `shrink` / `minimal`)
+As the foot's (SKIN_DETAIL / SKIN_MINIMAL), keyed per side by the SHIN's length on screen (knee - ankle, canvas px; `r.legPx`):
+FULL from 120 px (the pieces, the pairs' bends x d); MORPHING 120 -> 40 (bends turned toward straight, the shin's `grow` hull: a
+ball sliding from kneeBelow's center to the calf, size t = 1 - d); SIMPLE under 40 (hulls: legBorder + kneeBelow + calf, calf +
+kneeBelow + patch; the thigh thighBack + kneeAbove + patch; the patch still cut out of the part not owning it); MINIMAL morph 30 ->
+16 (the calf slides onto the leg border - kneeBelow axis and shrinks, the knee contact patch shrinks into its start H); MINIMAL under
+16 (each part the hull of its two border rings). No pop: switch bisected, simple 0.12 px^2 mean, minimal 0.01 at fine sampling
+(scratchpad legpop.mjs). Debug forces full. The knee sweep keeps only the rings needed (`sweepSubset`: sagitta under SWEEP_TOL
+0.25 px), Debug too. Reuse (`r.kept`) also checks the leg tiers.
+OPTIMIZED (2026-12-06): border band masks are LAZY (built when a fade reads them: none with Light off or fades too thin), the band
+contour grid coarser (STEP max(1, w / 10), arc samples by length / w), `exempt` lazy; the GPU plan's band fades cover only their
+band's box plus the blur's reach (they covered each leg part's whole box) and their atlas tiles likewise; the fade shader discards
+nil fragments and the skins' winding is cleared by a stencil-only pass (G.clear); atlas tiles at FADE_TILE_SIGMA 2 (was 3: under 6 /
+255 off, 37 px of a view). DEBUG OVERLAY: polylines thinned to OV_STEP 1.5 canvas px and culled off view, same-style strokes merged,
+empty strokes skipped, the red skeleton one stroke. Its raster still costs about 5-6 ms in Chrome (the strokes' area, not their
+count: per-color, dash, cap and width tests changed nothing). Measured (webgl2, one rig, knees, `modelBench.mjs --target=90
+[--debug=1]`, totals incl. ~4 ms readback): Debug off 31 / 31 / 24 / 11 -> 19-29 / 22 / 11 ms; Debug on 54 / 45 / 39 / 25 -> 46 /
+43 / 35 / 24 ms. Node JS build with skinParts: 7.6 / 5.9 / 6.2 / 9.2 / 8.2 / 7.4 -> 5.4 / 4.1 / 3.0 / 1.6 / 0.9 / 0.8 ms (distances
+120 - 4000); Debug 9-12 -> 4-6 ms. What is left near: the fades' atlas (mask raster + blur, ~4 ms GPU) and covers (~1-2).
 
 ## CHARTS: no stand-ins (model scene, 2026-12-06; illusionRender.js `chartFor`, `chartMap`, `rigObjects`, the build's `jobs`)
 The user: rings are not objects; an OBJECT (each foot, shin, knee, thigh) on screen is built whole, whatever its rings and lines do

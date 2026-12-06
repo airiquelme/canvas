@@ -132,7 +132,9 @@ struct AOut { @builtin(position) pos: vec4f, @location(0) rgba: vec4f, @location
 }
 @fragment fn fsFade(i: AOut) -> @location(0) vec4f {
   let t = i.map.x * (i.pos.xy - u.xf.yz) / u.xf.x + i.map.yz;
-  return vec4f(i.rgba.rgb, i.rgba.a * (1.0 - textureSampleLevel(atlasT, atlasS, t / ${ATLAS}.0, 0.0).r));
+  let a = i.rgba.a * (1.0 - textureSampleLevel(atlasT, atlasS, t / ${ATLAS}.0, 0.0).r);
+  if (a < 0.001) { discard; }   // (nothing to blend; the skin's winding is cleared after, plan.js G.clear)
+  return vec4f(i.rgba.rgb, a);
 }
 
 struct KOut { @builtin(position) pos: vec4f, @location(0) ndc: vec2f };
@@ -419,7 +421,7 @@ export async function createWebGPU(canvas, { preserveDrawingBuffer = false } = {
     for (const G of plan.fills) { draw(P.winding, G.tris, 0, 's'); draw(P.cover, G.boxes); }
     if (plan.fades.length) {   // the skins' fades: the skin's winding, then the fade by its tile
       pass.setBindGroup(1, fadeBind);
-      for (const G of plan.fades) { draw(P.winding, G.tris, 0, 's'); draw(fadePipe, G.boxes, 0, 'f'); }
+      for (const G of plan.fades) { draw(P.winding, G.tris, 0, 's'); draw(fadePipe, G.boxes, 0, 'f'); draw(P.zeroAll, G.clear, 0); }   // (G.clear: plan.js)
     }
     for (const G of plan.crescents) {   // (webgl2.js: the moved shape's winding as a flag, bit 7 = outside it)
       draw(P.winding, G.moved, 0, 's');

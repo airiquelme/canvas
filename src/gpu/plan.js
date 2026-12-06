@@ -14,7 +14,7 @@ import { skinFill } from '../config.js';
 export const gpuSkins = { on: true };   // (off: the skins are left to the 2D overlay, as before 2026-12-02; for comparisons)
 export const ATLAS = 2048;
 export const FADE_STRIDE = 10;
-const FADE_TILE_SIGMA = 3;
+const FADE_TILE_SIGMA = 2;   // (3 until 2026-12-06: the tiles 44% of the texels; a blur of 2 texels sampled bilinear is as smooth)
 // a list of loops ([{x, y}, ...], design px) as fan triangles [x, y, 0, 0, 0] and their box
 function loopTris(loops) {
   let n = 0;
@@ -243,8 +243,8 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
         if (!K.tris) {
           K.tris = loopTris(K.skin);
           K.texTris = K.textures.filter((t) => t.pts.length >= 2).map((t) => loopTris([bandLoop(t.pts, t.widths)]));
-          K.exTris = K.exempt.length ? loopTris(K.exempt) : null;
         }
+        if (P.fades.length && K.exTris === undefined) K.exTris = K.exempt.length ? loopTris(K.exempt) : null;   // (only with fades: the exempt hulls are built lazily)
         T = mapTris(K.tris, R.M); TX = K.texTris.map((t) => mapTris(t, R.M));
         XT = P.fades.length && K.exTris ? mapTris(K.exTris, R.M) : null;
       } else T = loopTris(sk.skin);
@@ -297,7 +297,19 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
     for (let k = 0; k < N; k++) {
       const E = entries[k];
       if (E.kind === 2) { shadowList.push(k); continue; }
-      if (E.kind === 3) { E.box = boxOf(E.T, null); fadeList.push(k); place(fadeOcc, fadeGroups, E.box, k, true); continue; }
+      if (E.kind === 3) {
+        E.box = E.skinBox = boxOf(E.T, null);
+        // (a BORDER fade (a mask of its own: the box minus the band) shows only within its blur's reach of the band: its cover box
+        // and its atlas tile are that much, not the whole skin's (2026-12-06: each covered every leg part's whole box))
+        if (E.noSkin && E.f.mask) {
+          const pad = (3 * E.f.sigma + Math.abs(E.f.dx) + Math.abs(E.f.dy) + 2) / F.fit;   // (blur and offset)
+          let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+          for (let i = 1; i < E.f.mask.length; i++) for (const q of E.f.mask[i]) { if (q.x < x0) x0 = q.x; if (q.x > x1) x1 = q.x; if (q.y < y0) y0 = q.y; if (q.y > y1) y1 = q.y; }
+          E.box = [Math.max(E.box[0], x0 - pad), Math.max(E.box[1], y0 - pad), Math.min(E.box[2], x1 + pad), Math.min(E.box[3], y1 + pad)];
+          if (!(E.box[2] > E.box[0] && E.box[3] > E.box[1])) continue;
+        }
+        fadeList.push(k); place(fadeOcc, fadeGroups, E.box, k, true); continue;
+      }
       if (!E.T) E.T = triOf(E.p);
       E.box = boxOf(E.T, E.p.M);
       if (E.kind === 0) place(fillOcc, fillGroups, E.box, k, E.p.alpha !== undefined && E.p.alpha < 1);
@@ -334,7 +346,7 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
       const E = entries[k];
       for (const f of [E.f]) {
         const pad = (3 * f.sigma + Math.abs(f.dx) + Math.abs(f.dy) + 2) / fit;   // (design px)
-        const b = E.T.box, x0 = Math.max(b[0] - pad, view.x0 - pad), y0 = Math.max(b[1] - pad, view.y0 - pad);
+        const b = E.noSkin ? E.box : E.T.box, x0 = Math.max(b[0] - pad, view.x0 - pad), y0 = Math.max(b[1] - pad, view.y0 - pad);
         const x1 = Math.min(b[2] + pad, view.x1 + pad), y1 = Math.min(b[3] + pad, view.y1 + pad);
         tiles.push({ E, f, k, x0, y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0), sc: Math.min(1, FADE_TILE_SIGMA / Math.max(f.sigma, 1e-6)) });
       }
@@ -363,6 +375,9 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
       const G = {};
       G.tris = range(sSink, () => { for (const k of list) pushTris(entries[k].T.tris, null); });
       G.boxes = range(fSink, () => { for (const k of list) { const E = entries[k]; if (E.map) pushFade(E.box, zOf(k), rgbOf(E.f.color), E.f.alpha, E.map); } });
+      // (then the skins' winding cleared over their whole boxes, stencil only: a fade's cover reaches only where it shows (a border
+      // fade's box, and the shader skips fragments where the fade is nil), which leaves the winding set elsewhere)
+      G.clear = range(cSink, () => { for (const k of list) pushBox(entries[k].skinBox, 0, BLACK); });
       return G;
     });
     // GROUND UNDERLAY: a band UNDER_PX canvas px wide along each ground piece's inner sides (not its contour, ci 4) in its color, at

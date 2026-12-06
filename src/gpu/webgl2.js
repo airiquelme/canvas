@@ -208,7 +208,9 @@ void main() {
   vec2 fc = vec2(gl_FragCoord.x, size.y - gl_FragCoord.y);
   vec2 dp = (fc - xf.yz) / xf.x;                 // design px
   vec2 t = v_map.x * dp + v_map.yz;              // its tile's texels (y down), the offset folded in
-  color = vec4(v_rgba.rgb, v_rgba.a * (1.0 - texture(mask, vec2(t.x / atlas, 1.0 - t.y / atlas)).r));
+  float a = v_rgba.a * (1.0 - texture(mask, vec2(t.x / atlas, 1.0 - t.y / atlas)).r);
+  if (a < 0.001) discard;                         // (nothing to blend: most of a skin; its winding is cleared after, plan.js G.clear)
+  color = vec4(v_rgba.rgb, a);
 }`;
 
 function program(gl, vs, fs) {
@@ -471,6 +473,7 @@ export function createWebGL2(canvas, { preserveDrawingBuffer = false } = {}) {
         gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(false);
         gl.stencilMask(0xff); gl.stencilFunc(gl.NOTEQUAL, 0, 0xff); gl.stencilOp(gl.KEEP, gl.ZERO, gl.ZERO);
         gl.drawArrays(gl.TRIANGLES, G.boxes[0], G.boxes[1] - G.boxes[0]);
+        boxes(G.clear, { func: gl.NOTEQUAL, zpass: gl.ZERO });
       }
     }
     gl.disable(gl.BLEND);

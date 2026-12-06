@@ -289,24 +289,40 @@ export const SKIN_HULLS = [
 //   where they wrap it), closed across each end, plus both parts' own images (the pair's hull when it has no two sides);
 // - { patch: part }: the knee's CONTACT PATCH of that part (rig.js CLEAR, `clear.patch`), while there is one;
 // - { sweep: solid }: the hull of that solid's SWEEP rings (the knee: its outline is their hull).
-// - { pit: [ringA, ringB] }: the KNEE PIT's gap, per side where the thigh's and the calf's lines wrap the contact patch: the quad
-//   of their straight runs from each ring to the patch, closed by the line between the rings (the sweep's hull stops there: a gap,
-//   bent and seen close). The thigh and the shin both fill it (2026-12-06, the user: the knee is its two rings and the lines
-//   joining them only; the knee's own hull with the runs' ends (2026-12-05) reached up the thigh, bent 160 seen from the front).
+//   (a `patch` piece is the HULL of the part's knee ring (its `between` partner) and the patch: its sides are the part's straight
+//   runs from the ring to the patch. It replaced the KNEE PIT quads (`pit`, removed 2026-12-06): filled by the thigh and the shin
+//   alike, each needed the other part's runs, which a chart job builds apart, and their guesses drew wedges and gaps)
 // `parts`: what its depth, its tone and its fades' size and offset are taken from (their centers); `ends`: its two border rings.
 // `next`: its NEIGHBORS across its rings (segments, or 'foot'), for the draw order at the rings (illusionRender.js ringOrder).
 // Each part is shaded as if the others did not exist (2026-12-06, the user: the smoothing across the rings was removed, to be
 // designed again). `color`: SKIN unless set.
+// DETAIL BY SIZE (2026-12-06, the user: as the foot's tiers): the shin's length on screen (knee to ankle, canvas px) sets the leg's
+// detail d (smoothstep), per side, for its shin, knee and thigh alike:
+// - d = 1 (from SEG_DETAIL.full): `pieces`, the full parts (bent sides, the contact patch's routes and cut);
+// - 0 < d < 1: the same, the pairs' bends turned by bend x d (straight at 0), plus `grow`: hulls with a ball SLIDING from `from`'s
+//   center to `to`'s, its size t = 1 - d times `to`'s (the shin's middle, between its rings and the calf, fills in);
+// - d = 0 (under SEG_DETAIL.simple): `simple`, a few hulls, exactly the morph's end (straight pairs: each pair's outline with the
+//   patch is the hull of the three), no sides built at all; the part not owning the patch still has its image cut out;
+// - MINIMAL (between SEG_DETAIL.morph and .minimal, m from 0 to 1): the simple hulls while each `shrink` ball slides onto the axis
+//   between its two rings' centers and shrinks to nothing, and the contact patch shrinks into its start at the knee pit (on both knee
+//   rings); at m = 1 they are `minimal`: each part only the hull of its two border rings.
+// The knee's sweep keeps only as many in-between rings as its outline needs (within a quarter px; renderer), at every tier.
+// Debug on: always the full detail.
+export const SEG_DETAIL = { full: 120, simple: 40, morph: 30, minimal: 16 };
 export const SEGMENTS = [
   { name: 'shin', parts: ['legBorder', 'kneeBelow', 'calf'], ends: ['legBorder', 'kneeBelow'], mirror: true,
-    pieces: [{ hull: ['legBorder', 'kneeBelow'] }, { between: ['calf', 'kneeBelow'] }, { between: ['calf', 'legBorder'] }, { patch: 'calf' }, { pit: ['kneeAbove', 'kneeBelow'] }],
+    pieces: [{ hull: ['legBorder', 'kneeBelow'] }, { between: ['calf', 'kneeBelow'] }, { between: ['calf', 'legBorder'] }, { patch: 'calf' }],
+    grow: [{ hull: ['kneeBelow', 'legBorder'], slide: { from: 'kneeBelow', to: 'calf' } }],
+    simple: [{ hull: ['legBorder', 'kneeBelow', 'calf'] }, { hull: ['calf', 'kneeBelow', 'kneeContact'], opt: ['kneeContact'] }],
+    shrink: { calf: ['legBorder', 'kneeBelow'] }, minimal: [{ hull: ['legBorder', 'kneeBelow'] }],
     next: ['foot', 'knee'] },
   { name: 'knee', parts: ['kneeBelow', 'kneeAbove'], ends: ['kneeBelow', 'kneeAbove'], mirror: true, pieces: [{ sweep: 'knee' }],
     next: ['shin', 'thigh'] },
   // (its top border is `thighBack`, the ring the knee's squish shapes (2026-12-06, the user); `thighBorder`, the placeholder ring
   // on the hip ball's cone, is no part of it any more)
   { name: 'thigh', parts: ['thighBack', 'kneeAbove'], ends: ['kneeAbove', 'thighBack'], mirror: true,
-    pieces: [{ between: ['thighBack', 'kneeAbove'] }, { patch: 'thighBack' }, { pit: ['kneeAbove', 'kneeBelow'] }],
+    pieces: [{ between: ['thighBack', 'kneeAbove'] }, { patch: 'thighBack' }],
+    simple: [{ hull: ['thighBack', 'kneeAbove', 'kneeContact'], opt: ['kneeContact'] }], minimal: [{ hull: ['thighBack', 'kneeAbove'] }],
     next: ['knee'] },
 ];
 
@@ -840,9 +856,13 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
   const sfx = (L, k) => L.map((n) => n + k);
   const segmentsOut = segments.flatMap((S) => (S.mirror ? ['L', 'R'] : ['']).map((k) => ({ name: S.name + k, color: S.color, parts: sfx(S.parts, k), ends: S.ends && sfx(S.ends, k),
     next: (S.next || []).map((n) => (n === 'foot' ? n : n + k)),
-    pieces: S.pieces.map((P) => (P.pit ? { pit: sfx(P.pit, k) } : P.hull ? { hull: sfx(P.hull, k) } : P.between ? { between: sfx(P.between, k) } : P.patch ? { patch: P.patch + k } : { sweep: P.sweep + k })) })));
+    pieces: S.pieces.map((P) => (P.hull ? { hull: sfx(P.hull, k) } : P.between ? { between: sfx(P.between, k) } : P.patch ? { patch: P.patch + k } : { sweep: P.sweep + k })),
+    // (the tiers' pieces, SEG_DETAIL; none given: the full pieces at every tier (the knee's sweep))
+    ...['simple', 'minimal', 'grow'].reduce((o, key) => (S[key] ? { ...o, [key]: S[key].map((P) => ({ hull: sfx(P.hull, k), opt: P.opt && sfx(P.opt, k),
+      slide: P.slide && { from: P.slide.from + k, to: P.slide.to + k } })) } : o), {}),
+    shrink: S.shrink && Object.fromEntries(Object.entries(S.shrink).map(([n, rs]) => [n + k, sfx(rs, k)])) })));
   const segBalls = new Set();
-  for (const S of segmentsOut) { S.parts.forEach((n) => segBalls.add(n)); for (const P of S.pieces) (P.hull || P.between || [P.patch]).forEach((n) => n && segBalls.add(n)); }
+  for (const S of segmentsOut) { S.parts.forEach((n) => segBalls.add(n)); for (const P of [...S.pieces, ...(S.simple || []), ...(S.grow || [])]) (P.hull || P.between || [P.patch]).forEach((n) => n && segBalls.add(n)); }
   segBalls.forEach((n) => lodBalls.add(n));
   // (MINIMAL: per side the fore ellipsoid { center, axes: [[unit, semi-axis] x 3] }, each simple ball's target, the hulls)
   const ballBy = {};
@@ -876,6 +896,6 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
     minimal.hulls[k] = SKIN_MINIMAL.hulls.map((g) => g.map((n) => n + k));
     minimal.balls[k] = new Set([...SKIN_MINIMAL.balls.map((n) => n + k), ...[...segBalls].filter((n) => n.endsWith(k))]);
   }
-  return { minimal, lodBalls, joints, bones, rings: placed, balls, solids: solidsOut, outlines: outs, skin: skinOut, skinLod, nails: nailsOut, shading: shadingOut, segments: segmentsOut,
+  return { minimal, lodBalls, joints, bones, rings: placed, balls, solids: solidsOut, outlines: outs, skin: skinOut, skinLod, nails: nailsOut, shading: shadingOut, segments: segmentsOut, segDetail: SEG_DETAIL,
     pose: { flex: turnOf('flex'), tilt: turnOf('tilt') }, yaw, height };
 }
