@@ -3,7 +3,8 @@
 // ground underlay. The backends only replay it with their own API.
 import { trianglesOf, beginFrame, Sink } from './tessellate.js';
 import { litOf, shadeOf, light } from '../illusion/light.js';
-import { skinParts, bandLoop } from '../illusion/illusionRender.js';
+import { skinParts } from '../illusion/illusionRender.js';
+import { pathBox } from '../core/geometry.js';
 import { skinFill } from '../config.js';
 
 // SKINS (the model scene's rigs, illusionRender.js `skeletons`): each is drawn in the frame's order by its depth, as any shape: its
@@ -14,30 +15,70 @@ import { skinFill } from '../config.js';
 export const gpuSkins = { on: true };   // (off: the skins are left to the 2D overlay, as before 2026-12-02; for comparisons)
 export const ATLAS = 2048;
 export const FADE_STRIDE = 10;
+// a BORDER BAND's cover vertex (illusionRender.js `borderBands`): [x, y, z, r, g, b, a, its front arc [H0, t0, H1, t1, H2], the part's
+// other border arc (t1 < t0: none), w, sigma, its recipe's row] (design px; an arc: screen (H0 . v, H1 . v) / (H2 . v), v = (1, cos t,
+// sin t), t in [t0, t1]): the shaders compute the blurred band per fragment, no atlas tile
+export const BAND_STRIDE = 32;
+// a band's RECIPE (2026-12-10, the user): its color at a pixel is the weighted mean of the parts it joins AS RENDERED there (each its
+// tone, then its dark fade, then its light fade, read from their atlas tiles as the fades do), so a fade crossing a border blends into
+// the neighbor's. One row of RECIPE_W rgba32f texels per band: per part (up to 3: a collapsing part's two bands mix three, settle)
+// 7 texels: [tone rgb, weight], then per fade (dark, light) [color rgb, alpha], [map S, ox, oy, 0], [its tile's texel rect x0 y0 x1 y1]
+// (alpha 0: none); texels 21 + s: the part's PRESENCE map [S, ox, oy, which tile: 1 dark, 2 light, 3 none] (its mask at the fragment
+// itself), times its SIDE of the front arc (+1 left of the arc's increasing angle, -1 right; 0: no side, no presence).
+// No weight at all: the vertex's flat color (rgb)
+export const RECIPE_W = 24;
 const FADE_TILE_SIGMA = 2;   // (3 until 2026-12-06: the tiles 44% of the texels; a blur of 2 texels sampled bilinear is as smooth)
-// a list of loops ([{x, y}, ...], design px) as fan triangles [x, y, 0, 0, 0] and their box
-function loopTris(loops) {
+// a list of loops (ARC PATHS: [{x, y, arc?}, ...], design px; geometry.js) as stencil triangles [x, y, u, v, mode] and their box:
+// a FAN over each loop's chord polygon, and each arc (cut into pieces of at most CURVE_SWEEP of its parameter) as CURVE TRIANGLES
+// (A, C, B) carrying their unit-circle coordinates, exactly as tessellate.js does for the shapes' arcs: c + U u + V v is affine in
+// (u, v), so u^2 + v^2 <= 1 per fragment is the exact ellipse (2026-12-09: the skins' arcs were sampled into polygons before)
+const CURVE_SWEEP = Math.PI / 4;
+export function loopTris(loops) {
   let n = 0;
-  for (const L of loops) if (L.length >= 3) n += (L.length - 2) * 3;
-  const t = new Float32Array(n * 5);
-  let o = 0, x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const L of loops) {
-    if (L.length < 3) continue;
-    const a = L[0];
-    for (let i = 1; i + 1 < L.length; i++) {
-      const b = L[i], c = L[i + 1];
-      t[o] = a.x; t[o + 1] = a.y; t[o + 5] = b.x; t[o + 6] = b.y; t[o + 10] = c.x; t[o + 11] = c.y;
-      o += 15;
-    }
-    for (const q of L) { if (q.x < x0) x0 = q.x; if (q.x > x1) x1 = q.x; if (q.y < y0) y0 = q.y; if (q.y > y1) y1 = q.y; }
+    if (L.length < 2) continue;
+    let k = 0;
+    for (let i = 0; i < L.length; i++) { const a = L[i].arc; if (a) { const m = Math.max(1, Math.ceil(Math.abs(a.t1 - a.t0) / CURVE_SWEEP)); n += m; k += m; } else if (L[i].bez) n++; }
+    n += Math.max(0, L.length + k - 2);   // (fan over the chord polygon: points + arc piece ends)
   }
-  return { tris: t, box: n ? [x0, y0, x1, y1] : [0, 0, 0, 0] };
+  const t = new Float32Array(n * 15);
+  let o = 0, x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  const put = (x, y, u, v, m) => { t[o] = x; t[o + 1] = y; t[o + 2] = u; t[o + 3] = v; t[o + 4] = m; o += 5; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; };
+  const PXs = [], PYs = [];
+  for (const L of loops) {
+    if (L.length < 2) continue;
+    PXs.length = 0; PYs.length = 0;
+    // (each point in order; an arc into point i is walked from its start (the previous point) in pieces)
+    for (let i = 0; i < L.length; i++) {
+      const q = L[i], a = q.arc;
+      if (a) {
+        const m = Math.max(1, Math.ceil(Math.abs(a.t1 - a.t0) / CURVE_SWEEP)), step = (a.t1 - a.t0) / m, kk = 1 / Math.cos(Math.abs(step) / 2);
+        const X = (u, v) => a.c.x + a.U.x * u + a.V.x * v, Y = (u, v) => a.c.y + a.U.y * u + a.V.y * v;
+        let cu = Math.cos(a.t0), sv = Math.sin(a.t0);
+        for (let k = 0; k < m; k++) {
+          const tb = a.t0 + step * (k + 1), tm = a.t0 + step * (k + 0.5), cb = Math.cos(tb), sb = Math.sin(tb), uc = Math.cos(tm) * kk, vc = Math.sin(tm) * kk;
+          put(X(cu, sv), Y(cu, sv), cu, sv, 1); put(X(uc, vc), Y(uc, vc), uc, vc, 1); put(X(cb, sb), Y(cb, sb), cb, sb, 1);
+          if (k > 0) { PXs.push(X(cu, sv)); PYs.push(Y(cu, sv)); }
+          cu = cb; sv = sb;
+        }
+      }
+      else if (q.bez) {   // (a CONIC edge (geometry.js `bez`): one triangle prev, control, q with the barycentric b0, b2 as u, v and mode
+        // 2 + 4 w^2: the shaders keep b1^2 <= 4 w^2 b0 b2, b1 = 1 - u - v (exact, as the unit circle for arcs))
+        const A = L[(i + L.length - 1) % L.length], z = q.bez, K = 2 + 4 * z.w * z.w;
+        put(A.x, A.y, 1, 0, K); put(z.x, z.y, 0, 0, K); put(q.x, q.y, 0, 1, K);
+      }
+      PXs.push(q.x); PYs.push(q.y);
+    }
+    for (let i = 1; i + 1 < PXs.length; i++) { put(PXs[0], PYs[0], 0, 0, 0); put(PXs[i], PYs[i], 0, 0, 0); put(PXs[i + 1], PYs[i + 1], 0, 0, 0); }
+  }
+  return { tris: o === t.length ? t : t.subarray(0, o), box: o ? [x0, y0, x1, y1] : [0, 0, 0, 0] };
 }
 
 // cached triangles (loopTris') under the 2D affine map M ({ a, b, c, d, e, f }): a new array, the box of the mapped box's corners
 function mapTris(src, M) {
   const s = src.tris, t = new Float32Array(s.length), { a, b, c, d, e, f } = M;
-  for (let o = 0; o < s.length; o += 5) { const x = s[o], y = s[o + 1]; t[o] = a * x + c * y + e; t[o + 1] = b * x + d * y + f; }
+  // (the curve triangles' unit-circle u, v and mode copied as they are: they are affine-invariant)
+  for (let o = 0; o < s.length; o += 5) { const x = s[o], y = s[o + 1]; t[o] = a * x + c * y + e; t[o + 1] = b * x + d * y + f; t[o + 2] = s[o + 2]; t[o + 3] = s[o + 3]; t[o + 4] = s[o + 4]; }
   const [x0, y0, x1, y1] = src.box;
   let X0 = Infinity, Y0 = Infinity, X1 = -Infinity, Y1 = -Infinity;
   for (const [x, y] of [[x0, y0], [x1, y0], [x0, y1], [x1, y1]]) { const X = a * x + c * y + e, Y = b * x + d * y + f; X0 = Math.min(X0, X); X1 = Math.max(X1, X); Y0 = Math.min(Y0, Y); Y1 = Math.max(Y1, Y); }
@@ -75,7 +116,7 @@ let BAND = new Uint8Array(256), L0 = new Int32Array(256), L1 = new Int32Array(25
 //   each a [first, end) vertex range of its sink.
 export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (skins: the backend draws the skins, fades included)
   // (fSink: fade boxes [x, y, z, r, g, b, a, S, ox, oy]: S, ox, oy its tile's map)
-  const sSink = new Sink(5), cSink = new Sink(8), fSink = new Sink(FADE_STRIDE);
+  const sSink = new Sink(5), cSink = new Sink(8), fSink = new Sink(FADE_STRIDE), bSink = new Sink(BAND_STRIDE);
   // PER-PIXEL GROUND (F.pixelGround, webgl2.js): GDATA_STRIDE floats per ground piece this frame, its view ray's terms against its
   // patch's sheet curve (local coordinates, from the eye, in double precision here: h(t) = a2(D) t^2 + (gx Dx + gz Dz) t + h(eye)):
   // A, B, C (the curve's quadratic part), gx, gz (its slope at the eye), k0 (the eye's height over it), ex, ez (the eye in the
@@ -83,6 +124,7 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
   // shade and base colors (rgb 0-1), then which movers' shadows (bit i: F.casters[i]) and which lamps (bit i: F.lamps[i]) can
   // reach it: the shader tests only those. Its index is the cover vertices' gid.
   let gdata = new Float32Array(GDATA_STRIDE * 1024), gn = 0;
+  let recData = new Float32Array(RECIPE_W * 4 * 16), recN = 0;   // (the bands' recipes, RECIPE_W texels a row)
   const groundId = (s, p) => {
     const o = s.o, r = p.ref || p, base = r.base || p.base;
     if (!base || p.spike) return -1;   // (the grass edge's spikes: their tone is their own, illusionRender.js)
@@ -153,6 +195,23 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
       c[q] = P[i]; c[q + 1] = P[i + 1]; c[q + 2] = z; c[q + 3] = rgb[0]; c[q + 4] = rgb[1]; c[q + 5] = rgb[2]; c[q + 6] = a; c[q + 7] = gid; q += 8;
     }
     cSink.n += 6;
+  };
+  const NO_ARC = [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, -1];   // (t1 < t0: none)
+  const pushBand = (b, z, rgb, a, B, id) => {
+    bSink.reserve(6);
+    const c = bSink.f, P = [b[0], b[1], b[2], b[1], b[0], b[3], b[0], b[3], b[2], b[1], b[2], b[3]], o2 = B.other || NO_ARC;
+    let q = bSink.n * BAND_STRIDE;
+    for (let i = 0; i < 12; i += 2) {
+      c[q] = P[i]; c[q + 1] = P[i + 1]; c[q + 2] = z; c[q + 3] = rgb[0]; c[q + 4] = rgb[1]; c[q + 5] = rgb[2]; c[q + 6] = a;
+      for (const [o, h] of [[7, B.H], [18, o2]]) {   // (per arc, 11 floats: H0 and t0, H1 and t1, H2)
+        c[q + o] = h[0]; c[q + o + 1] = h[1]; c[q + o + 2] = h[2]; c[q + o + 3] = h[9];
+        c[q + o + 4] = h[3]; c[q + o + 5] = h[4]; c[q + o + 6] = h[5]; c[q + o + 7] = h[10];
+        c[q + o + 8] = h[6]; c[q + o + 9] = h[7]; c[q + o + 10] = h[8];
+      }
+      c[q + 29] = B.w; c[q + 30] = B.sigma; c[q + 31] = id;
+      q += BAND_STRIDE;
+    }
+    bSink.n += 6;
   };
   const pushFade = (b, z, rgb, a, m) => {
     fSink.reserve(6);
@@ -234,15 +293,17 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
     const skins = drawSkins && gpuSkins.on && skinFill.on && F.skeletons ? F.skeletons.filter((sk) => (sk.reuse ? sk.reuse.K.skin.length : sk.skin && sk.skin.length)).sort((a, b) => b.depth - a.depth) : [];
     if (drawSkins && gpuSkins.on && skinFill.on) F.skinDrawn = true;   // (the overlay leaves them out)
     let skinAt = 0;
+    const partsOf = new Map();   // (a part's names -> its skinParts this frame)
     const pushSkin = (sk) => {
       const P = skinParts(sk, F.fit, true), R = sk.reuse;
+      if (sk.shading && sk.shading.names) partsOf.set(sk.shading.names, P);   // (the bands' recipes read every part's fades)
       // (a REUSED skin (illusionRender.js `r.kept`): its triangles built once per kept reference (`K.tris`), mapped by M)
       let T, TX = null, XT = null;
       if (R) {
         const K = R.K;
         if (!K.tris) {
           K.tris = loopTris(K.skin);
-          K.texTris = K.textures.filter((t) => t.pts.length >= 2).map((t) => loopTris([bandLoop(t.pts, t.widths)]));
+          K.texTris = K.textures.filter((t) => t.loop.length > 2).map((t) => loopTris([t.loop]));
         }
         if (P.fades.length && K.exTris === undefined) K.exTris = K.exempt.length ? loopTris(K.exempt) : null;   // (only with fades: the exempt hulls are built lazily)
         T = mapTris(K.tris, R.M); TX = K.texTris.map((t) => mapTris(t, R.M));
@@ -252,7 +313,8 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
       P.textures.forEach(({ loop, color }, i) => entries.push({ kind: 0, p: { fill: color }, T: TX ? TX[i] : loopTris([loop]), gid: -1 }));
       if (P.fades.length) {
         const X = R ? XT : P.exempt.length ? loopTris(P.exempt) : null;
-        for (const f of P.fades) entries.push(f.mask ? { kind: 3, T, X: loopTris(f.mask), noSkin: true, f } : { kind: 3, T, X, f });
+        const nm = sk.shading && sk.shading.names;
+        for (const f of P.fades) entries.push(f.band ? { kind: 3, T, noSkin: true, f, band: true } : f.mask ? { kind: 3, T, X: loopTris(f.mask), noSkin: true, f } : { kind: 3, T, X, f, nm });
       }
     };
     F.shapes.forEach((s, si) => {
@@ -301,14 +363,21 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
         E.box = E.skinBox = boxOf(E.T, null);
         // (a BORDER fade (a mask of its own: the box minus the band) shows only within its blur's reach of the band: its cover box
         // and its atlas tile are that much, not the whole skin's (2026-12-06: each covered every leg part's whole box))
-        if (E.noSkin && E.f.mask) {
+        if (E.band) {   // (a per-pixel band: its cover only its reach, f.band.box)
+          const bb = E.f.band.box;
+          E.box = [Math.max(E.box[0], bb[0]), Math.max(E.box[1], bb[1]), Math.min(E.box[2], bb[2]), Math.min(E.box[3], bb[3])];
+          if (!(E.box[2] > E.box[0] && E.box[3] > E.box[1])) continue;
+        } else if (E.noSkin && E.f.mask) {
           const pad = (3 * E.f.sigma + Math.abs(E.f.dx) + Math.abs(E.f.dy) + 2) / F.fit;   // (blur and offset)
           let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-          for (let i = 1; i < E.f.mask.length; i++) for (const q of E.f.mask[i]) { if (q.x < x0) x0 = q.x; if (q.x > x1) x1 = q.x; if (q.y < y0) y0 = q.y; if (q.y > y1) y1 = q.y; }
+          for (let i = 1; i < E.f.mask.length; i++) { const b = pathBox(E.f.mask[i]); if (b.x0 < x0) x0 = b.x0; if (b.x1 > x1) x1 = b.x1; if (b.y0 < y0) y0 = b.y0; if (b.y1 > y1) y1 = b.y1; }   // (arcs' bulge included)
           E.box = [Math.max(E.box[0], x0 - pad), Math.max(E.box[1], y0 - pad), Math.min(E.box[2], x1 + pad), Math.min(E.box[3], y1 + pad)];
           if (!(E.box[2] > E.box[0] && E.box[3] > E.box[1])) continue;
         }
-        fadeList.push(k); place(fadeOcc, fadeGroups, E.box, k, true); continue;
+        // (GROUPED BY THE SKIN'S BOX, not the cover's (2026-12-09): a group shares one stencil, the union of its fades' skins, so a
+        // border fade (its cover shrunk to its band) grouped with a neighboring part's fade painted the band onto that part's skin
+        // up to its cover box: a shade with straight screen edges on the next part)
+        fadeList.push(k); place(fadeOcc, fadeGroups, E.skinBox, k, true); continue;
       }
       if (!E.T) E.T = triOf(E.p);
       E.box = boxOf(E.T, E.p.M);
@@ -322,7 +391,35 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
         place(cresOcc, cresGroups, unionBox(E.box, E.mbox), k);
       }
     }
-    sSink.clear(); cSink.clear(); fSink.clear();
+    sSink.clear(); cSink.clear(); fSink.clear(); bSink.clear();
+    recN = 0;
+    // (a band's recipe row (RECIPE_W); none (-1) without a mix: its flat color)
+    const recipe = (mx) => {
+      if (!mx || !mx.size) return -1;
+      const W = RECIPE_W * 4;
+      if (recData.length < (recN + 1) * W) { const d = new Float32Array(Math.max(16, (recN + 1) * 2) * W); d.set(recData); recData = d; }
+      const d = recData, o0 = recN * W;
+      d.fill(0, o0, o0 + W);
+      let s = 0;
+      const pres = [Infinity, Infinity, Infinity];
+      for (const [nm, e] of mx) {
+        if (s >= 3 || !(e.w > 0)) continue;
+        const P = partsOf.get(nm), o = o0 + s * 28, tone = rgbOf(P ? P.color : e.tone);
+        d[o] = tone[0]; d[o + 1] = tone[1]; d[o + 2] = tone[2]; d[o + 3] = e.w;
+        if (P) for (const f of P.fades) {
+          if (f.band || f.mask || !f.map || !f.rect) continue;
+          const q = o + (f.key === 'dark' ? 4 : 16), c = rgbOf(f.color), pq = o0 + 84 + s * 4;
+          // (the part's presence from its SHARPER mask (the smaller blur): a wide blur let an absent part leak in past its outline)
+          if (f.sigma < pres[s]) { d[pq] = f.map0[0]; d[pq + 1] = f.map0[1]; d[pq + 2] = f.map0[2]; d[pq + 3] = f.key === 'dark' ? 1 : 2; pres[s] = f.sigma; }
+          d[q] = c[0]; d[q + 1] = c[1]; d[q + 2] = c[2]; d[q + 3] = f.alpha;
+          d[q + 4] = f.map[0]; d[q + 5] = f.map[1]; d[q + 6] = f.map[2];
+          d[q + 8] = f.rect[0]; d[q + 9] = f.rect[1]; d[q + 10] = f.rect[2]; d[q + 11] = f.rect[3];
+        }
+        { const pq = o0 + 84 + s * 4, sd = e.side || 0; d[pq + 3] = sd ? sd * (d[pq + 3] || 3) : 0; }   // (sign: its side; 3: no presence map)
+        s++;
+      }
+      return recN++;
+    };
     const range = (sink, f) => { const a = sink.n; f(); return [a, sink.n]; };
     const fills = fillGroups.map((list) => {
       const G = {};
@@ -342,19 +439,34 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
     // scaled down together if they don't fit), the mask's stencil triangles (skin, exempt), and its cover boxes with the map from
     // design px to its tile, shifted by the fade's offset: tile = S design + o
     const fit = F.fit, tiles = [];
+    // (a part's fade tiles also cover every band it is mixed into: the band reads them on the neighbor's side too, where the part's
+    // mask is its ring's straight continuation (illusionRender.js `extOf`))
+    const reach = new Map();
+    for (const k of fadeList) {
+      const E = entries[k], mx = E.band && E.f.band.mix;
+      if (mx) for (const nm of mx.keys()) { const o = reach.get(nm), b = E.f.band.box; reach.set(nm, o ? unionBox(o, b) : b); }
+    }
     for (const k of fadeList) {
       const E = entries[k];
+      if (E.band) continue;   // (no tile: computed per pixel)
       for (const f of [E.f]) {
         const pad = (3 * f.sigma + Math.abs(f.dx) + Math.abs(f.dy) + 2) / fit;   // (design px)
-        const b = E.noSkin ? E.box : E.T.box, x0 = Math.max(b[0] - pad, view.x0 - pad), y0 = Math.max(b[1] - pad, view.y0 - pad);
+        const b0 = E.noSkin ? E.box : E.T.box, rb = !E.noSkin && E.nm && reach.get(E.nm), b = rb ? unionBox(b0, rb) : b0, x0 = Math.max(b[0] - pad, view.x0 - pad), y0 = Math.max(b[1] - pad, view.y0 - pad);
         const x1 = Math.min(b[2] + pad, view.x1 + pad), y1 = Math.min(b[3] + pad, view.y1 + pad);
-        tiles.push({ E, f, k, x0, y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0), sc: Math.min(1, FADE_TILE_SIGMA / Math.max(f.sigma, 1e-6)) });
+        tiles.push({ E, f, k, x0, y0, x1, y1, ax: b0[0] - pad, ay: b0[1] - pad, sc: Math.min(1, FADE_TILE_SIGMA / Math.max(f.sigma, 1e-6)) });
       }
     }
     for (let shrink = 1; tiles.length; shrink *= 0.75) {   // (shelf packing, 2 texels apart)
       let x = 0, y = 0, row = 0, ok = true;
       for (const t of tiles) {
-        const S = t.sc * shrink * fit, tw = Math.ceil(t.w * S) + 2, th = Math.ceil(t.h * S) + 2;
+        // (THE TILE'S TEXEL GRID ANCHORED TO THE PART (2026-12-10, the user: the fades ebbed like waves as the camera turned): the
+        // mask is rasterized without antialiasing a few device px a texel and then blurred, which is steady only while the grid
+        // moves with the part. Cut to the view or widened to the bands the part feeds, the tile's corner sat on the screen's edge
+        // or a band's arc end, the part slid across the grid and its blurred edges stepped by a texel. Now the corner is the
+        // part's own padded box corner moved by whole texels)
+        const S = t.sc * shrink * fit;
+        t.X0 = t.ax + Math.floor((t.x0 - t.ax) * S) / S; t.Y0 = t.ay + Math.floor((t.y0 - t.ay) * S) / S;
+        const tw = Math.ceil(Math.max(0, t.x1 - t.X0) * S) + 2, th = Math.ceil(Math.max(0, t.y1 - t.Y0) * S) + 2;
         if (x + tw > ATLAS) { x = 0; y += row + 2; row = 0; }
         if (tw > ATLAS || y + th > ATLAS) { ok = false; break; }
         t.S = S; t.tx = x; t.ty = y; t.tw = tw; t.th = th; t.sigmaT = t.f.sigma * t.sc * shrink;
@@ -363,18 +475,21 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
       if (ok) break;
     }
     const masks = tiles.map((t) => {
-      const M = { tile: [t.tx, t.ty, t.tw, t.th], xf: [t.S, t.tx + 1 - t.S * t.x0, t.ty + 1 - t.S * t.y0], sigma: t.sigmaT };
+      const M = { tile: [t.tx, t.ty, t.tw, t.th], xf: [t.S, t.tx + 1 - t.S * t.X0, t.ty + 1 - t.S * t.Y0], sigma: t.sigmaT };
       M.skin = range(sSink, () => { if (!t.E.noSkin) pushTris(t.E.T.tris, null); });
       M.exempt = range(sSink, () => { if (t.E.X) pushTris(t.E.X.tris, null); });
       const f = t.f, ddx = f.dx / fit, ddy = f.dy / fit;   // (the sample point: the fragment moved back by the offset)
       f.map = [t.S, M.xf[1] - t.S * ddx, M.xf[2] - t.S * ddy];
+      f.map0 = [t.S, M.xf[1], M.xf[2]];   // (the fragment itself: the part's PRESENCE there, for the bands' mixes)
+      f.rect = [t.tx + 1, t.ty + 1, t.tx + t.tw - 1, t.ty + t.th - 1];   // (its texels, inside the 2 between tiles)
       if (f === t.E.f) t.E.map = f.map;
       return M;
     });
     const fades = fadeGroups.map((list) => {
       const G = {};
       G.tris = range(sSink, () => { for (const k of list) pushTris(entries[k].T.tris, null); });
-      G.boxes = range(fSink, () => { for (const k of list) { const E = entries[k]; if (E.map) pushFade(E.box, zOf(k), rgbOf(E.f.color), E.f.alpha, E.map); } });
+      G.boxes = range(fSink, () => { for (const k of list) { const E = entries[k]; if (E.map && !E.band) pushFade(E.box, zOf(k), rgbOf(E.f.color), E.f.alpha, E.map); } });
+      G.bands = range(bSink, () => { for (const k of list) { const E = entries[k]; if (E.band) pushBand(E.box, zOf(k), rgbOf(E.f.color), E.f.alpha, E.f.band, recipe(E.f.band.mix)); } });
       // (then the skins' winding cleared over their whole boxes, stencil only: a fade's cover reaches only where it shows (a border
       // fade's box, and the shader skips fragments where the fade is nil), which leaves the winding set elsewhere)
       G.clear = range(cSink, () => { for (const k of list) pushBox(entries[k].skinBox, 0, BLACK); });
@@ -465,7 +580,7 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
       G.allBox = range(cSink, () => pushBox(unionBox(hb, sb), 0, BLACK));
       shadows.push(G);
     }
-    return { sSink, cSink, fSink, fills, crescents, shadows, under, masks, fades, entries: N, ground: { data: gdata, n: gn } };
+    return { sSink, cSink, fSink, bSink, fills, crescents, shadows, under, masks, fades, entries: N, ground: { data: gdata, n: gn }, recipes: { data: recData, n: recN } };
   }
   return { plan };
 }

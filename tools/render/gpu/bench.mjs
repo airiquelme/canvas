@@ -1,7 +1,7 @@
 // Frame timings per backend in headless Chrome on the machine's GPU (`npm run bench`): node tools/render/gpu/bench.mjs [backends...]
 import { launch } from './cdp.mjs';
 const kinds = process.argv.slice(2).filter((a) => !a.startsWith('--'));
-const list = kinds.length ? kinds : ['canvas', 'webgl2', 'webgpu'];
+const list = kinds.length ? kinds : ['webgl2', 'webgpu'];
 const gpu = (process.argv.find((a) => a.startsWith('--gpu=')) || '--gpu=hardware').split('=')[1];
 for (const backend of list) {
   const b = await launch({ gpu, width: 1600, height: 900 });

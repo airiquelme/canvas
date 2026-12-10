@@ -24,14 +24,14 @@ async function loadStep(text) {   // (shows the step and lets the page paint it)
   await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
 }
 await loadStep('Starting the renderer');
-// BACKENDS (illusion scenes, src/gpu/backend.js): WebGPU, WebGL2 or Canvas 2D, the best the browser runs unless ?backend= names
-// one. A GPU backend draws on its own canvas under #game, which then only holds the overlay (Debug view, the ground edit's aim)
-// on a transparent background; with Strokes on (no GPU path yet) the frame is drawn in Canvas 2D on #game.
+// BACKENDS (illusion scenes, src/gpu/backend.js): WebGL2 or WebGPU, the best the browser runs unless ?backend= names one (Canvas 2D
+// is no longer an option: only a browser with neither still falls back to it, unmaintained). A GPU backend draws on its own canvas
+// under #game, which then only holds the overlay (Debug view, the ground edit's aim) on a transparent background.
 const params = new URLSearchParams(location.search);
 const illusionAtLoad = !['shells', 'basic', 'full'].includes(params.get('scene'));
 const wantedBackend = params.get('backend');
 let gpu = null, gpuCanvas = null;
-if (illusionAtLoad && wantedBackend !== 'canvas') {
+if (illusionAtLoad) {
   gpuCanvas = document.createElement('canvas');
   gpuCanvas.style.cssText = 'position:fixed; left:0; top:0; z-index:0; display:block;';
   canvas.before(gpuCanvas);
@@ -223,7 +223,7 @@ function trackFrame(ts) {
     const sel = document.createElement('select');
     sel.style.cssText = 'font:12px sans-serif; background:#222; color:#fff; border:1px solid #555; border-radius:4px; padding:2px;';
     const current = gpu && !strokes.on ? gpu.name : 'canvas';
-    for (const [v, t] of [['webgl2', 'WebGL2'], ['webgpu', 'WebGPU'], ['canvas', 'Canvas 2D']]) {
+    for (const [v, t] of [['webgl2', 'WebGL2'], ['webgpu', 'WebGPU']]) {
       const op = document.createElement('option'); op.value = v; op.textContent = t; op.selected = v === current; sel.append(op);
     }
     sel.addEventListener('change', () => { const q = new URLSearchParams(location.search); q.set('backend', sel.value); location.search = q.toString(); });

@@ -643,8 +643,9 @@ const crs = (p, q) => p.x * q.y - p.y * q.x;
 export function loopArea2(loop) {
   let s = 0;
   for (let i = 0; i < loop.length; i++) {
-    const p = loop[(i + loop.length - 1) % loop.length], q = loop[i], a = q.arc;
-    s += a ? crs(a.c, a.U) * (Math.cos(a.t1) - Math.cos(a.t0)) + crs(a.c, a.V) * (Math.sin(a.t1) - Math.sin(a.t0)) + crs(a.U, a.V) * (a.t1 - a.t0) : crs(p, q);
+    const p = loop[(i + loop.length - 1) % loop.length], q = loop[i], a = q.arc, z = q.bez;
+    s += a ? crs(a.c, a.U) * (Math.cos(a.t1) - Math.cos(a.t0)) + crs(a.c, a.V) * (Math.sin(a.t1) - Math.sin(a.t0)) + crs(a.U, a.V) * (a.t1 - a.t0)
+      : z ? crs(p, q) + bezSegRatio(z.w) * ((z.x - p.x) * (q.y - p.y) - (z.y - p.y) * (q.x - p.x)) : crs(p, q);
   }
   return s;
 }
@@ -790,6 +791,7 @@ export function untwistLoop(loop, depth = 0) {
 
 // Is the point inside the loop? Even-odd ray cast toward +x, on the exact edges.
 export function pointInLoop(p, loop) {
+  loop = unBez(loop);
   let inside = false;
   for (let i = 0; i < loop.length; i++) {
     const s = loop[(i + loop.length - 1) % loop.length], e = loop[i], a = e.arc;
@@ -884,6 +886,7 @@ function linkStretches(stretches, dist, path) {
 // next point where poly's boundary leaves, its arcs kept as arcs. A position on the cut's boundary is k + u (edge k, from
 // cut[k] to cut[k + 1], at fraction u).
 export function subtractPolygon(poly, cut) {
+  poly = unBez(poly); cut = unBez(cut);   // (conic edges: not handled by the booleans, flattened within 0.01 px)
   poly = dedupeLoop(poly); cut = dedupeLoop(cut);
   const n = poly.length, qn = cut.length;
   if (n < 2 || qn < 2) return [poly];
@@ -941,6 +944,7 @@ export function subtractPolygon(poly, cut) {
 // wherever it bites in, the circle's own arc (against the loop's turning direction, an exact arc) to the next point where
 // the boundary leaves the disc. A loop with no part in the disc is returned as is.
 export function subtractDisc(poly, center, radius) {
+  poly = unBez(poly);
   poly = dedupeLoop(poly);
   if (poly.length < 2) return [poly];
   const walk = refineLoop(poly, (p, q, a) => edgeCircleHits(p, q, a, center, radius));
@@ -1044,7 +1048,7 @@ export function loopCircleCross(loop, s0, s1, center, radius) {
 // in and meet at X on the inner side of the line; the curve is the rational quadratic Bezier (end A, X, end B) with weight `round`,
 // an exact ellipse arc tangent to both ellipses and inside their triangle. When the tangents don't meet ahead of both ends: the
 // straight line. Sampled (32 steps), from A to B.
-export function bentSide(A, B, E, bend, round = 0.7) {
+export function bentSide(A, B, E, bend, round = 0.7, maxTurn = null) {   // (maxTurn: radians, in place of the short line's cut below)
   // (u: along the straight line, A's end to B's (not center to center: with very different radii that leans off the line and
   // the turned tangents could miss each other))
   const P0 = E.i === 0 ? E.p : E.q, Q0 = E.i === 0 ? E.q : E.p;
@@ -1053,18 +1057,283 @@ export function bentSide(A, B, E, bend, round = 0.7) {
   // quarter of the line's length (else the turned tangents miss each other); continuous, so the bend fades instead of popping)
   const L = Math.hypot(ux, uy), rr = Math.max(Math.hypot(P0.x - A.center.x, P0.y - A.center.y), Math.hypot(Q0.x - B.center.x, Q0.y - B.center.y), 1e-9);
   // (a NEGATIVE bend curves the side OUTWARD: the ends turned away from each other, the tangents meet at X on the outer side)
-  const e = Math.sign(bend) * Math.min((Math.abs(bend) * Math.PI) / 180, Math.asin(Math.min(1, (0.25 * L) / rr)));
+  const e = Math.sign(bend) * Math.min((Math.abs(bend) * Math.PI) / 180, maxTurn != null ? maxTurn : Math.asin(Math.min(1, (0.25 * L) / rr)));
   const sg = -n.y * ux + n.x * uy >= 0 ? 1 : -1, tA = E.t + sg * e, tB = E.t - sg * e;
+  const J = bentApex(A, B, E, tA, tB), PA = J.PA, PB = J.PB, X = J.X;
+  if (!X) return [P0, Q0];
+  // (EXACT (2026-12-09, the user: no polygonal lines, ever): the curve is an ellipse arc (round < 1), returned as an ARC PATH: its
+  // start, then its end carrying the arc (the loops-with-arcs format below), drawn and filled exactly)
+  return conicPath(PA, X, PB, round);
+}
+// A bent side's ends on A and B at the normal angles tA, tB and the apex X where their tangents meet (each tangent oriented along
+// the side E, A's end to B's): { PA, PB, X }, X null when the tangents do not meet ahead of both ends (no conic: straight)
+export function bentApex(A, B, E, tA, tB) {
+  const P0 = E.i === 0 ? E.p : E.q, Q0 = E.i === 0 ? E.q : E.p, ux = Q0.x - P0.x, uy = Q0.y - P0.y;
   const PA = ellipsePoint(A, tA), PB = ellipsePoint(B, tB);
   const tan = (t, sgn) => { let d = { x: -Math.sin(t), y: Math.cos(t) }; if ((d.x * ux + d.y * uy) * sgn < 0) d = { x: -d.x, y: -d.y }; return d; };
   const dA = tan(tA, 1), dB = tan(tB, -1), den = dA.x * dB.y - dA.y * dB.x;
   const wx = PB.x - PA.x, wy = PB.y - PA.y, s = (wx * dB.y - wy * dB.x) / den, r = (wx * dA.y - wy * dA.x) / den;
-  const straight = [P0, Q0];
-  if (!(Math.abs(den) > 1e-12) || !(s > 0) || !(r > 0)) return straight;
-  const X = { x: PA.x + s * dA.x, y: PA.y + s * dA.y }, pts = [];
-  for (let k = 0; k <= 32; k++) {
-    const t = k / 32, a = (1 - t) * (1 - t), b = 2 * round * t * (1 - t), c = t * t, d = a + b + c;
-    pts.push({ x: (a * PA.x + b * X.x + c * PB.x) / d, y: (a * PA.y + b * X.y + c * PB.y) / d });
+  const X = !(Math.abs(den) > 1e-12) || !(s > 0) || !(r > 0) ? null : { x: PA.x + s * dA.x, y: PA.y + s * dA.y };
+  return { PA, PB, X };
+}
+// The normal angles bentSide turns its ends to (same arguments): { tA, tB }
+export function bentEnds(A, B, E, bend, maxTurn = null) {
+  const P0 = E.i === 0 ? E.p : E.q, Q0 = E.i === 0 ? E.q : E.p, ux = Q0.x - P0.x, uy = Q0.y - P0.y;
+  const L = Math.hypot(ux, uy), rr = Math.max(Math.hypot(P0.x - A.center.x, P0.y - A.center.y), Math.hypot(Q0.x - B.center.x, Q0.y - B.center.y), 1e-9);
+  const e = Math.sign(bend) * Math.min((Math.abs(bend) * Math.PI) / 180, maxTurn != null ? maxTurn : Math.asin(Math.min(1, (0.25 * L) / rr)));
+  const sg = -Math.sin(E.t) * ux + Math.cos(E.t) * uy >= 0 ? 1 : -1;
+  return { tA: E.t + sg * e, tB: E.t - sg * e };
+}
+// SMOOTH AND EXACT CURVES (2026-12-09, the user: never polygonal). Curves are ARC PATHS: points, each possibly carrying `arc` (the
+// exact elliptic edge into it: the loops-with-arcs format, `arcPoint`), drawn with ctx.ellipse / the GPU's curve triangles.
+// The rational quadratic Bezier A, X, B with middle weight w < 1 is an arc of an ellipse: center C = (M - w^2 X) / (1 - w^2) (M the
+// chord's middle), U = S - C (S its middle point, B(1/2)), V along the chord, t from -phi to phi (cos phi = (M - C) . U / U . U).
+// Null when it is no ellipse arc (w >= 1, or straight).
+export function conicArc(A, X, B, w) {
+  if (!(w > 0 && w < 1 - 1e-9)) return null;
+  const M = { x: (A.x + B.x) / 2, y: (A.y + B.y) / 2 }, k = 1 - w * w;
+  const C = { x: (M.x - w * w * X.x) / k, y: (M.y - w * w * X.y) / k };
+  const S = { x: (M.x + w * X.x) / (1 + w), y: (M.y + w * X.y) / (1 + w) };
+  const U = { x: S.x - C.x, y: S.y - C.y }, uu = U.x * U.x + U.y * U.y;
+  if (!(uu > 1e-18)) return null;
+  const cph = ((M.x - C.x) * U.x + (M.y - C.y) * U.y) / uu, phi = Math.acos(Math.max(-1, Math.min(1, cph))), sp = Math.sin(phi);
+  if (!(sp > 1e-9)) return null;
+  const V = { x: (B.x - A.x) / (2 * sp), y: (B.y - A.y) / (2 * sp) };
+  return { c: C, U, V, t0: -phi, t1: phi };
+}
+// The conic as an arc path [A, B + arc] (a conic edge `bez` where it is no ellipse arc)
+export function conicPath(A, X, B, w) {
+  const a = conicArc(A, X, B, w);
+  if (a) { const E = arcPoint(a, a.t1); return [{ x: A.x, y: A.y }, { x: E.x, y: E.y, arc: a }]; }
+  return [{ x: A.x, y: A.y }, bezEdge(A, X, B, w)];   // (a parabola or hyperbola: a conic edge, 2026-12-09)
+}
+// An arc path reversed (each arc moved to the point it now leads into, reversed; a loop's first point's arc is its closing edge,
+// handled alike): new points, the old ones untouched
+export function revPath(P) {
+  const n = P.length, out = new Array(n);
+  for (let k = 0; k < n; k++) { const q = P[n - 1 - k], nx = P[(2 * n - k) % n], a = nx.arc; out[k] = a ? { x: q.x, y: q.y, arc: reverseArc(a) } : nx.bez ? { x: q.x, y: q.y, bez: nx.bez } : { x: q.x, y: q.y }; }
+  // (out[k] = P[n - 1 - k]; the edge into it now comes from P[n - k], whose arc ran P[n - 1 - k] -> P[n - k]; a conic edge is
+  // the same curve either way: its control point and weight kept)
+  for (const key of ['tag', 'names']) if (P[key] !== undefined) out[key] = P[key];
+  return out;
+}
+// An arc path's points as a polyline within tol (each arc sampled by its curvature): for code that reads points only
+export function flattenPath(P, tol = 0.1) {
+  const out = [];
+  for (let k = 0; k < P.length; k++) {
+    const q = P[k], a = q.arc;
+    if (q.bez && k > 0) out.push(...bezSamples(P[k - 1], q.bez, q, tol));
+    if (a && k > 0) {
+      const ra = Math.max(Math.hypot(a.U.x, a.U.y), Math.hypot(a.V.x, a.V.y)), d = Math.abs(a.t1 - a.t0);
+      const m = Math.min(512, Math.max(1, Math.ceil(d / Math.sqrt((8 * tol) / Math.max(ra, 1e-9)))));
+      for (let i = 1; i < m; i++) out.push(arcPoint(a, a.t0 + ((a.t1 - a.t0) * i) / m));
+    }
+    out.push({ x: q.x, y: q.y });
   }
-  return pts;
+  if (P[0] && P[0].bez && P.length > 1) out.push(...bezSamples(P[P.length - 1], P[0].bez, P[0], tol));
+  if (P[0] && P[0].arc) {   // (a loop's closing arc)
+    const a = P[0].arc, ra = Math.max(Math.hypot(a.U.x, a.U.y), Math.hypot(a.V.x, a.V.y)), d = Math.abs(a.t1 - a.t0);
+    const m = Math.min(512, Math.max(1, Math.ceil(d / Math.sqrt((8 * tol) / Math.max(ra, 1e-9)))));
+    for (let i = 1; i < m; i++) out.push(arcPoint(a, a.t0 + ((a.t1 - a.t0) * i) / m));
+  }
+  for (const key of ['tag', 'names']) if (P[key] !== undefined) out[key] = P[key];
+  return out;
+}
+// An arc path's box (its arcs' whole ellipses: a loose bound)
+export function pathBox(P) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const q of P) {
+    if (q.x < x0) x0 = q.x; if (q.x > x1) x1 = q.x; if (q.y < y0) y0 = q.y; if (q.y > y1) y1 = q.y;
+    const a = q.arc;
+    if (a) { const rx = Math.hypot(a.U.x, a.V.x), ry = Math.hypot(a.U.y, a.V.y); x0 = Math.min(x0, a.c.x - rx); x1 = Math.max(x1, a.c.x + rx); y0 = Math.min(y0, a.c.y - ry); y1 = Math.max(y1, a.c.y + ry); }
+    const z = q.bez;   // (a conic edge lies in the triangle of its ends and control point)
+    if (z) { if (z.x < x0) x0 = z.x; if (z.x > x1) x1 = z.x; if (z.y < y0) y0 = z.y; if (z.y > y1) y1 = z.y; }
+  }
+  return { x0, y0, x1, y1 };
+}
+// An arc path traced on a canvas context or Path2D (no moveTo for the first point when `cont`); `close` for a loop
+export function tracePathArcs(g, P, close) {
+  if (!P.length) return;
+  g.moveTo(P[0].x, P[0].y);
+  for (let k = 1; k < P.length; k++) { const q = P[k]; if (q.arc) g.ellipse(...canvasArc(q.arc)); else if (q.bez) traceBez(g, P[k - 1], q.bez, q); else g.lineTo(q.x, q.y); }
+  if (close) { if (P[0].arc) g.ellipse(...canvasArc(P[0].arc)); else if (P[0].bez && P.length > 1) traceBez(g, P[P.length - 1], P[0].bez, P[0]); g.closePath(); }
+}
+// SMOOTH CURVES (2026-12-09): a curve as a polyline whose chords lie within SMOOTH_TOL design px of it (and within it of its own
+// midpoints: 16 starting steps, each halved while its true middle is off the chord by more, up to 2^-14 of the curve). `f(t)` (t in
+// 0..1) gives a screen point, or null where the curve is not drawn (behind the eye): the runs between, each end bisected to where it
+// stops. Returns the runs (arrays of points).
+export const SMOOTH_TOL = 0.05;
+export function smoothRuns(f, tol = SMOOTH_TOL) {
+  const runs = [];
+  let cur = null;
+  const edge = (t0, t1, in0) => { for (let k = 0; k < 30; k++) { const m = (t0 + t1) / 2; if (!!f(m) === in0) t0 = m; else t1 = m; } return f(in0 ? t0 : t1); };
+  const seg = (t0, p0, t1, p1, depth) => {
+    const tm = (t0 + t1) / 2, pm = f(tm);
+    if (pm && depth < 14) {
+      const dx = p1.x - p0.x, dy = p1.y - p0.y, l = Math.hypot(dx, dy);
+      const off = l > 1e-9 ? Math.abs((pm.x - p0.x) * dy - (pm.y - p0.y) * dx) / l : Math.hypot(pm.x - p0.x, pm.y - p0.y);
+      if (off > tol || depth < 1) { seg(t0, p0, tm, pm, depth + 1); seg(tm, pm, t1, p1, depth + 1); return; }
+    }
+    cur.push(p1);
+  };
+  const N = 16;
+  let t0 = 0, p0 = f(0);
+  if (p0) cur = [p0];
+  for (let k = 1; k <= N; k++) {
+    const t1 = k / N, p1 = f(t1);
+    if (p0 && p1) seg(t0, p0, t1, p1, 0);
+    else if (p0 && !p1) { const e = edge(t0, t1, true); if (e) cur.push(e); runs.push(cur); cur = null; }
+    else if (!p0 && p1) { const e = edge(t0, t1, false); cur = [e || p1]; if (e) seg(t0, e, t1, p1, 0); else cur.push(p1); }
+    t0 = t1; p0 = p1;
+  }
+  if (cur) runs.push(cur);
+  return runs.filter((r) => r.length > 1);
+}
+// A rational quadratic Bezier (A, X, B, middle weight w) as a smooth polyline
+export function conicSamples(A, X, B, w, tol) {
+  const f = (t) => { const a = (1 - t) * (1 - t), b = 2 * w * t * (1 - t), c = t * t, d = a + b + c; return { x: (a * A.x + b * X.x + c * B.x) / d, y: (a * A.y + b * X.y + c * B.y) / d }; };
+  return smoothRuns(f, tol)[0] || [A, B];
+}
+// CONIC EDGES (2026-12-09, the user: every curve a formula). A point may carry `bez` { x, y, w }: the edge into it from the previous
+// point is the rational quadratic Bezier (previous, (x, y), this point) with middle weight w > 0: an ellipse arc for w < 1 (made
+// here as an `arc` instead), a parabola for 1, a hyperbola past 1. It lies in the triangle of its three points; in barycentric
+// coordinates (b0, b1, b2) of that triangle the curve is b1^2 = 4 w^2 b0 b2, the segment between it and the chord b1^2 <= 4 w^2 b0 b2
+// (the GPU's conic triangles test exactly that). Drawn exactly on the GPU; on Canvas 2D (no rational curves) split in halves until
+// each piece is within 0.01 px of a plain quadratic (quadraticCurveTo).
+export function bezPoint(A, z, B, t) {
+  const a = (1 - t) * (1 - t), b = 2 * z.w * t * (1 - t), c = t * t, d = a + b + c;
+  return { x: (a * A.x + b * z.x + c * B.x) / d, y: (a * A.y + b * z.y + c * B.y) / d };
+}
+// The edge (A ->) B with control X and weight w: an `arc` for w < 1, `bez` otherwise, a line when straight
+export function bezEdge(A, X, B, w) {
+  const cr = (X.x - A.x) * (B.y - A.y) - (X.y - A.y) * (B.x - A.x), l2 = (B.x - A.x) ** 2 + (B.y - A.y) ** 2;
+  if (!(w > 0) || !(Math.abs(cr) > 1e-12 * Math.max(l2, 1e-12))) return { x: B.x, y: B.y };
+  if (w < 1 - 1e-7) { const a = conicArc(A, X, B, w); if (a) return { x: B.x, y: B.y, arc: a }; }
+  return { x: B.x, y: B.y, bez: { x: X.x, y: X.y, w } };
+}
+// The segment's area (chord to curve) over its triangle's, closed form: (2 w / k) (w - I1) / (1 + w), k = 2 (w - 1), I1 the
+// integral of 1 / (1 + k t (1 - t)) over [0, 1]; a series near w = 1 (2 / 3 there: the parabola's)
+export function bezSegRatio(w) {
+  const k = 2 * (w - 1);
+  if (Math.abs(k) < 1e-3) return ((2 * w) / (1 + w)) * (2 / 3 - k / 30 + (k * k) / 140);
+  const al = (1 + w) / 2, q = Math.sqrt(Math.abs(k) / al) / 2;
+  const I1 = k < 0 ? (2 / Math.sqrt(al * -k)) * Math.atan(q) : (2 / Math.sqrt(al * k)) * Math.atanh(q);
+  return ((2 * w) / k) * ((w - I1) / (1 + w));
+}
+function bezSamples(A, z, B, tol) {   // (the interior points of a conic edge, within tol: for code that reads points only)
+  const h = Math.abs((z.x - A.x) * (B.y - A.y) - (z.y - A.y) * (B.x - A.x)) / (Math.hypot(B.x - A.x, B.y - A.y) || 1);
+  const m = Math.min(512, Math.max(1, Math.ceil(Math.sqrt((h * Math.max(1, z.w)) / Math.max(tol, 1e-9)))));
+  const o = []; for (let i = 1; i < m; i++) o.push(bezPoint(A, z, B, i / m));
+  return o;
+}
+export function traceBez(g, A, z, B, depth = 0) {
+  const w = z.w, M = { x: (A.x + B.x) / 2, y: (A.y + B.y) / 2 }, off = (Math.hypot(z.x - M.x, z.y - M.y) * Math.abs(w - 1)) / (2 * (1 + w));
+  if (off < 0.01 || depth > 16) { g.quadraticCurveTo(z.x, z.y, B.x, B.y); return; }
+  const S = { x: (A.x + 2 * w * z.x + B.x) / (2 * (1 + w)), y: (A.y + 2 * w * z.y + B.y) / (2 * (1 + w)) }, w2 = Math.sqrt((1 + w) / 2);
+  traceBez(g, A, { x: (A.x + w * z.x) / (1 + w), y: (A.y + w * z.y) / (1 + w), w: w2 }, S, depth + 1);
+  traceBez(g, S, { x: (w * z.x + B.x) / (1 + w), y: (w * z.y + B.y) / (1 + w), w: w2 }, B, depth + 1);
+}
+// A loop or path with its conic edges flattened (within 0.01 px): for the booleans, which take lines and arcs only
+export function unBez(P) {
+  if (!P || !P.some((q) => q.bez)) return P;
+  const o = [];
+  for (let k = 0; k < P.length; k++) {
+    const q = P[k], prev = P[(k + P.length - 1) % P.length];
+    if (q.bez && (k > 0 || P.length > 1)) o.push(...bezSamples(prev, q.bez, q, 0.01));
+    const c = { ...q }; delete c.bez; o.push(c);
+  }
+  for (const key of ['tag', 'names']) if (P[key] !== undefined) o[key] = P[key];
+  return o;
+}
+// HOMOGENEOUS CONICS: a conic segment as three control points [X, Y, Z, W] (each times its weight): its points on screen
+// (X / Z, Y / Z) and its depth Z / W along it are exact ratios of quadratics, so a 3D circle arc or conic (any projection) and a
+// 2D conic under a homography are all this. `homRuns` cuts it where its depth is at least `lim` (the roots of a quadratic) and
+// gives each part as exact edges; a part whose middle control point is not in front of the eye (its image no bounded conic piece in
+// the control triangle) or whose weight passes 8 is halved first.
+const blossom = (Q, a, b) => { const k0 = (1 - a) * (1 - b), k1 = (1 - a) * b + a * (1 - b), k2 = a * b; return Q[0].map((_, i) => k0 * Q[0][i] + k1 * Q[1][i] + k2 * Q[2][i]); };
+// items in order of the parameter, for t in (0, 1]: { x, y, h: [X, Y, Z] of the point (W 1), edge (the edge into it or null), in }
+// (`in`: on a part in front; a gap behind gets one point of its own, in: false); the start point itself is the caller's
+export function homRuns(Q, lim) {
+  const g = Q.map((P) => P[2] - lim * P[3]), a = g[0] - 2 * g[1] + g[2], b = 2 * (g[1] - g[0]), c = g[0];
+  const ts = [0];
+  if (Math.abs(a) > 1e-14 * (Math.abs(b) + Math.abs(c))) { const D = b * b - 4 * a * c; if (D > 0) { const sq = Math.sqrt(D), r1 = (-b - Math.sign(b || 1) * sq) / 2; for (const t of [r1 / a, c / r1]) if (t > 1e-12 && t < 1 - 1e-12) ts.push(t); } }
+  else if (Math.abs(b) > 0) { const t = -c / b; if (t > 1e-12 && t < 1 - 1e-12) ts.push(t); }
+  ts.sort((x, y) => x - y); ts.push(1);
+  const pt = (P) => ({ x: P[0] / P[2], y: P[1] / P[2], h: [P[0] / P[3], P[1] / P[3], P[2] / P[3]] });
+  const out = [];
+  const emit = (R, depth) => {
+    const A = pt(R[0]), B = pt(R[2]), ok = R[1][2] > 1e-9 * Math.sqrt(R[0][2] * R[2][2]);
+    const w = ok ? R[1][2] / Math.sqrt(R[0][2] * R[2][2]) : 0;
+    if ((!ok || w > 8) && depth < 14) { const L = [R[0], blossom(R, 0, 0.5), blossom(R, 0.5, 0.5)], Rr = [blossom(R, 0.5, 0.5), blossom(R, 0.5, 1), R[2]]; emit(L, depth + 1); emit(Rr, depth + 1); return; }
+    out.push({ ...B, edge: ok ? bezEdge(A, { x: R[1][0] / R[1][2], y: R[1][1] / R[1][2] }, B, w) : { x: B.x, y: B.y }, in: true });
+  };
+  for (let i = 0; i + 1 < ts.length; i++) {
+    const t0 = ts[i], t1 = ts[i + 1], tm = (t0 + t1) / 2, inside = (1 - tm) * (1 - tm) * g[0] + 2 * tm * (1 - tm) * g[1] + tm * tm * g[2] >= 0;
+    if (!inside) { const P = blossom(Q, tm, tm); out.push({ ...pt(P), edge: null, in: false }); if (t1 < 1) { const E = blossom(Q, t1, t1); out.push({ ...pt(E), edge: null, in: true, start: true }); } continue; }
+    emit([blossom(Q, t0, t0), blossom(Q, t0, t1), blossom(Q, t1, t1)], 0);
+  }
+  return out;
+}
+// A conic segment (homogeneous control points) as arc paths: its runs in front of `lim`
+export function homPaths(Qs, lim, startIn) {
+  const runs = [];
+  let cur = startIn ? [startIn] : null;
+  for (const Q of Qs) for (const it of homRuns(Q, lim)) {
+    if (!it.in) { if (cur && cur.length > 1) runs.push(cur); cur = null; continue; }
+    if (it.start || !cur) { if (cur && cur.length > 1) runs.push(cur); cur = [{ x: it.x, y: it.y }]; continue; }
+    cur.push(it.edge);
+  }
+  if (cur && cur.length > 1) runs.push(cur);
+  return runs;
+}
+// An arc c + U cos t + V sin t (t0 -> t1; 2D or 3D points) as rational quadratic pieces of at most 90 degrees, each as homogeneous
+// control points through H (a point -> [X, Y, Z], linear in it; W 1)
+export function arcHom(c, U, V, t0, t1, H) {
+  const n = Math.max(1, Math.ceil(Math.abs(t1 - t0) / (Math.PI / 2) - 1e-9)), st = (t1 - t0) / n, w = Math.cos(st / 2), out = [];
+  const P = (t, k) => { const ct = Math.cos(t) * k, sn = Math.sin(t) * k, q = { x: c.x + U.x * ct + V.x * sn, y: c.y + U.y * ct + V.y * sn }; if (c.z !== undefined) q.z = c.z + U.z * ct + V.z * sn; return q; };
+  for (let i = 0; i < n; i++) {
+    const a = t0 + st * i, b = a + st, A = H(P(a, 1)), X = H(P(a + st / 2, 1 / w)), B = H(P(b, 1));
+    out.push([[...A, 1], [X[0] * w, X[1] * w, X[2] * w, w], [...B, 1]]);
+  }
+  return out;
+}
+// A rational quadratic (A, X, B, weight w; 2D or 3D) as homogeneous control points through H
+export const bezHom = (A, X, B, w, H) => { const a = H(A), x = H(X), b = H(B); return [[...a, 1], [x[0] * w, x[1] * w, x[2] * w, w], [...b, 1]]; };
+// A SMOOTH CURVE with no closed form as conic edges: f(t) (t in 0..1) a screen point; each piece the conic with the curve's end
+// points and end tangents (numeric) through its middle point (exact for a conic), halved while a quarter point is off it by more
+// than tol (its implicit distance). Tangent continuous, no corners. Returns the arc path f(0) ... f(1).
+export function conicFit(f, tol = SMOOTH_TOL) {
+  const der = (t) => { const h = 1e-6, a = f(Math.max(0, t - h)), b = f(Math.min(1, t + h)); return { x: b.x - a.x, y: b.y - a.y }; };
+  const P0 = f(0), out = [{ x: P0.x, y: P0.y }];
+  const fit = (Pa, Ta, Pb, Tb, Pm) => {
+    const d = { x: Pb.x - Pa.x, y: Pb.y - Pa.y }, den = Ta.x * Tb.y - Ta.y * Tb.x;
+    if (!(Math.abs(den) > 1e-14 * Math.hypot(Ta.x, Ta.y) * Math.hypot(Tb.x, Tb.y))) return null;
+    const sA = (d.x * Tb.y - d.y * Tb.x) / den, sB = (Ta.x * d.y - Ta.y * d.x) / den;
+    if (!(sA > 0 && sB > 0)) return null;
+    const X = { x: Pa.x + sA * Ta.x, y: Pa.y + sA * Ta.y };
+    const ar = (X.x - Pa.x) * d.y - (X.y - Pa.y) * d.x;
+    if (!(Math.abs(ar) > 1e-12)) return null;
+    const bary = (Q) => { const b1 = ((Q.x - Pa.x) * d.y - (Q.y - Pa.y) * d.x) / ar, b2 = ((X.x - Pa.x) * (Q.y - Pa.y) - (X.y - Pa.y) * (Q.x - Pa.x)) / ar; return [1 - b1 - b2, b1, b2]; };
+    const [m0, m1, m2] = bary(Pm);
+    if (!(m0 > 0 && m1 > 0 && m2 > 0)) return null;
+    const w = m1 / (2 * Math.sqrt(m0 * m2)), K = 4 * w * w;
+    // (the implicit distance: |F| / |grad F|, F = b1^2 - K b0 b2, the b's affine in the point)
+    const g1 = { x: d.y / ar, y: -d.x / ar }, g2 = { x: -(X.y - Pa.y) / ar, y: (X.x - Pa.x) / ar }, g0 = { x: -g1.x - g2.x, y: -g1.y - g2.y };
+    const dist = (Q) => { const [b0, b1, b2] = bary(Q), F = b1 * b1 - K * b0 * b2, gx = 2 * b1 * g1.x - K * (b2 * g0.x + b0 * g2.x), gy = 2 * b1 * g1.y - K * (b2 * g0.y + b0 * g2.y); return Math.abs(F) / (Math.hypot(gx, gy) || 1e-300); };
+    return { X, w, dist };
+  };
+  const piece = (ta, Pa, Ta, tb, Pb, Tb, depth) => {
+    const tm = (ta + tb) / 2, Pm = f(tm), q1 = f(ta + (tb - ta) / 4), q3 = f(ta + (3 * (tb - ta)) / 4);
+    const chord = Math.hypot(Pb.x - Pa.x, Pb.y - Pa.y), off = (Q) => Math.abs((Q.x - Pa.x) * (Pb.y - Pa.y) - (Q.y - Pa.y) * (Pb.x - Pa.x)) / (chord || 1);
+    if (Math.max(off(Pm), off(q1), off(q3)) <= tol * 0.25 && (chord > 0 || depth > 0)) { out.push({ x: Pb.x, y: Pb.y }); return; }   // (straight)
+    const e = fit(Pa, Ta, Pb, Tb, Pm);
+    if (e && e.dist(q1) <= tol && e.dist(q3) <= tol) { out.push(bezEdge(Pa, e.X, Pb, e.w)); return; }
+    if (depth >= 14) { out.push({ x: Pm.x, y: Pm.y }, { x: Pb.x, y: Pb.y }); return; }
+    const Tm = der(tm);
+    piece(ta, Pa, Ta, tm, Pm, Tm, depth + 1); piece(tm, Pm, Tm, tb, Pb, Tb, depth + 1);
+  };
+  const N = 2;
+  let ta = 0, Pa = P0, Ta = der(0);
+  for (let k = 1; k <= N; k++) { const tb = k / N, Pb = f(tb), Tb = der(tb); piece(ta, Pa, Ta, tb, Pb, Tb, 0); ta = tb; Pa = Pb; Ta = Tb; }
+  return out;
 }

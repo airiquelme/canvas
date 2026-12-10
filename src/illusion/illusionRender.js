@@ -27,7 +27,7 @@ import { buildFigure, buildStaticFigure, BONES, SKIN } from './figure.js';
 import { markSides, polylineSides, shownSamples, sampleOutline, curveRuns, MARK_COLOR } from './marks.js';
 import { player } from '../core/flyCamera.js';
 import { placeRig, precomputeRig } from '../model/rig.js';
-import { projectedCircleEllipse, ellipseSupport, ellipsePoint, ellipseParam, bentSide } from '../core/geometry.js';
+import { projectedCircleEllipse, ellipseSupport, ellipsePoint, ellipseParam, bentSide, bentEnds, conicPath, revPath, flattenPath, pathBox, tracePathArcs, canvasArc, loopArea2, subtractPolygon, pointInLoop, mapArc, homographyEllipse, arcThrough, arcPoint, homRuns, homPaths, arcHom, bezHom, conicFit, traceBez, bezEdge } from '../core/geometry.js';
 let frameSway = null;   // this frame's wind field (buildIllusionFrame), or null
 
 // One color per side (capsule: end arc 2, line, end arc 1, line), distinct from every fill.
@@ -145,6 +145,16 @@ const HULL_TOL = 0.01;
 // the result.
 const hullIds = new WeakMap();
 let hullIdNext = 0, hullMemo = new Map(), hullMemoSize = 0;
+// A border ring's SKIN NORMAL at its point at parameter (cos, sin): the in-plane outward normal (u, v perpendicular: rig.js stores
+// every ring so), with its part along the ring's `axis` removed when it has one (2026-12-09): the body runs through the ring along
+// `axis` (a ring cut aslant, the leg opening at about 48 degrees to the thigh), and its skin there is a tube's, square to it. The
+// in-plane normal alone swung the opening's front arc round wildly seen from above and behind (nearly along its plane's normal).
+function ringNormal(g, c, sn, uu, vv) {
+  let x = g.u.x * c / uu + g.v.x * sn / vv, y = g.u.y * c / uu + g.v.y * sn / vv, z = g.u.z * c / uu + g.v.z * sn / vv;
+  const d = g.axis;
+  if (d) { const k = x * d.x + y * d.y + z * d.z; x -= k * d.x; y -= k * d.y; z -= k * d.z; }
+  return { x, y, z };
+}
 export function hullSides(E) {
   const n = E.length;
   if (n < 2) return [];
@@ -153,9 +163,23 @@ export function hullSides(E) {
   const hit = hullMemo.get(key);
   if (hit) return hit;
   if (++hullMemoSize > 4096) { hullMemo = new Map(); hullMemoSize = 1; }   // (ids only grow: keep the map bounded)
-  const res = hullSidesAdaptive(E);
+  const res = dropTouches(hullSidesAdaptive(E));
   hullMemo.set(key, res);
   return res;
+}
+// (two images TOUCHING with a common tangent (the knee's two rings share their hinge point: seen from straight behind both outlines
+// are tangent there) give, by rounding, either nothing or a pair of zero-length edges i -> j, j -> i at the same normal, j's arc
+// between them empty: two extra sides that came and went from one flex step to the next (2026-12-10, the knee at 150-160 degrees
+// seen from behind). Such a pair is dropped: the hull is the same without it)
+function dropTouches(H) {
+  const m = H.length;
+  if (m < 3) return H;
+  const near = (u, v) => Math.hypot(u.x - v.x, u.y - v.y) < 0.01;   // (design px: the pair spans about 2e-3 px)
+  for (let k = 0; k < m; k++) {
+    const P = H[k], Q = H[(k + 1) % m];
+    if (P.j === Q.i && P.i === Q.j && near(P.p, P.q) && near(Q.p, Q.q) && near(P.q, Q.p)) return dropTouches(H.filter((E) => E !== P && E !== Q));
+  }
+  return H;
 }
 function hullSidesAdaptive(E) {
   const n = E.length;
@@ -251,12 +275,27 @@ export function bandLoop(pts, widths) {
     N.push({ nx, ny, dx: dx / l, dy: dy / l });
     L.push({ x: pts[k].x + nx * h, y: pts[k].y + ny * h }); Rt.push({ x: pts[k].x - nx * h, y: pts[k].y - ny * h });
   }
-  const cap = (k, sg) => {   // (from one side to the other round the end: sg 1 the end (ahead), -1 the start (behind))
-    const p = pts[k], { nx, ny, dx, dy } = N[k], h = widths[k] / 2, out = [];
-    for (let i = 1; i < 12; i++) { const a = (i / 12) * Math.PI, c = Math.cos(a) * sg, s = Math.sin(a) * sg; out.push({ x: p.x + h * (nx * c + dx * s), y: p.y + h * (ny * c + dy * s) }); }
-    return out;
-  };
-  return [...L, ...cap(pts.length - 1, 1), ...Rt.reverse(), ...cap(0, -1)];
+  // (the round ends EXACT (2026-12-09): each a half circle arc round its end point, from one side to the other: sg 1 the end
+  // (ahead), -1 the start (behind); the start's is the loop's closing edge, carried by its first point)
+  const cap = (k, sg) => { const p = pts[k], { nx, ny, dx, dy } = N[k], h = widths[k] / 2; return { c: { x: p.x, y: p.y }, U: { x: sg * h * nx, y: sg * h * ny }, V: { x: sg * h * dx, y: sg * h * dy }, t0: 0, t1: Math.PI }; };
+  const n = pts.length, R = Rt.reverse();
+  if (!(widths[n - 1] > 0) || !(widths[0] > 0)) return [...L, ...R];
+  R[0] = { ...R[0], arc: cap(n - 1, 1) };
+  L[0] = { ...L[0], arc: cap(0, -1) };
+  return [...L, ...R];
+}
+// A band along a SMOOTH CURVE (2026-12-09): fc(f) its middle line, fw(f) its full width (f in 0..1); its two offset sides as conic
+// edges (conicFit: tangent continuous, within SMOOTH_TOL), its round ends exact half circles, as bandLoop
+export function curveBand(fc, fw) {
+  const tan = (f) => { const h = 1e-6, a = fc(Math.max(0, f - h)), b = fc(Math.min(1, f + h)), dx = b.x - a.x, dy = b.y - a.y, l = Math.hypot(dx, dy) || 1; return { x: dx / l, y: dy / l }; };
+  const side = (sg) => (f) => { const c = fc(f), d = tan(f), h = (sg * fw(f)) / 2; return { x: c.x - d.y * h, y: c.y + d.x * h }; };
+  const L = conicFit(side(1)), R = revPath(conicFit(side(-1)));
+  const w0 = fw(0), w1 = fw(1);
+  if (!(w0 > 0) || !(w1 > 0)) return [...L, ...R];
+  const cap = (f, sg, w) => { const p = fc(f), d = tan(f), h = w / 2; return { c: { x: p.x, y: p.y }, U: { x: -sg * h * d.y, y: sg * h * d.x }, V: { x: sg * h * d.x, y: sg * h * d.y }, t0: 0, t1: Math.PI }; };
+  R[0] = { x: R[0].x, y: R[0].y, arc: cap(1, 1, w1) };
+  L[0] = { x: L[0].x, y: L[0].y, arc: cap(0, -1, w0) };
+  return [...L, ...R];
 }
 // The INNER common tangents of two screen ellipses (the two lines crossing between them): [{ p, q }], p on A, q on B; none when
 // they overlap. A line with normal angle t has A on its side up to it (support h_A(t)) and B beyond it (B's support toward -n is
@@ -264,82 +303,71 @@ export function bandLoop(pts, widths) {
 // The closed outline of the hull of some screen ellipses as points: each hull edge (hullSides) and, between two edges, the arc
 // of the ellipse they share (sampled within ARC_TOL of the true arc, at least 2 steps); one ellipse alone: its whole outline. Normal angles increase along
 // it (clockwise on screen).
-// A CONVEX loop L minus the ellipse E ({ center, a, b, angle }), as loops (none, one, or more where E cuts across L): L's boundary
-// outside E, with its exact crossings of E (each edge against E: a quadratic), joined by E's own arcs inside L (sampled within
-// `tol`). A loop holding E's center is first halved by the line through it along E's long axis (a loop cannot hold a hole), so
-// every loop it works on crosses E's boundary or misses E.
-function convexMinusEllipse(L, E, tol) {
-  const ca = Math.cos(E.angle), sa = Math.sin(E.angle);
-  const loc = (q) => { const dx = q.x - E.center.x, dy = q.y - E.center.y; return { x: (dx * ca + dy * sa) / E.a, y: (-dx * sa + dy * ca) / E.b }; };
-  const at = (t) => { const c = Math.cos(t), sn = Math.sin(t); return { x: E.center.x + E.a * c * ca - E.b * sn * sa, y: E.center.y + E.a * c * sa + E.b * sn * ca }; };
-  const paramOf = (q) => { const u = loc(q); return Math.atan2(u.y, u.x); };
-  const inL = (M, q) => { let w = false; for (let i = 0, j = M.length - 1; i < M.length; j = i++) { const p1 = M[i], p2 = M[j]; if ((p1.y > q.y) !== (p2.y > q.y) && q.x < ((p2.x - p1.x) * (q.y - p1.y)) / (p2.y - p1.y) + p1.x) w = !w; } return w; };
-  const one = (M) => {
-    // (the walk: M's points with E's crossings inserted, each step flagged inside E (at its middle))
-    const W = [];
-    for (let i = 0; i < M.length; i++) {
-      const P = M[i], Q = M[(i + 1) % M.length], p = loc(P), q = loc(Q), dx = q.x - p.x, dy = q.y - p.y;
-      W.push({ x: P.x, y: P.y });
-      const A = dx * dx + dy * dy, B = 2 * (p.x * dx + p.y * dy), C = p.x * p.x + p.y * p.y - 1, D = B * B - 4 * A * C;
-      if (A > 0 && D > 0) {
-        const r = Math.sqrt(D), ts = [(-B - r) / (2 * A), (-B + r) / (2 * A)].filter((t) => t > 1e-9 && t < 1 - 1e-9);
-        for (const t of ts) W.push({ x: P.x + (Q.x - P.x) * t, y: P.y + (Q.y - P.y) * t, hit: true });
-      }
-    }
-    const n = W.length, mid = (k) => { const P = W[k], Q = W[(k + 1) % n], u = loc({ x: (P.x + Q.x) / 2, y: (P.y + Q.y) / 2 }); return u.x * u.x + u.y * u.y < 1; };
-    const ins = W.map((_, k) => mid(k));
-    if (!ins.some(Boolean)) return [M];
-    if (ins.every(Boolean)) return [];
-    // (stretches outside E: from a crossing where a step leaves E to the next crossing where one enters it)
-    const st = [];
-    for (let k = 0; k < n; k++) {
-      if (ins[(k + n - 1) % n] && !ins[k]) {
-        const pts = [W[k]];
-        let j = k;
-        while (!ins[j]) { j = (j + 1) % n; pts.push(W[j]); if (j === k) break; }
-        st.push({ pts, X: paramOf(W[k]), Y: paramOf(W[j]) });
-      }
-    }
-    // (from a stretch's end on E, along E INSIDE M to the nearest stretch start that way)
-    const used = new Set(), out = [];
-    for (let s0 = 0; s0 < st.length; s0++) {
-      if (used.has(s0)) continue;
-      const loop = [];
-      let s = s0;
-      for (let guard = 0; guard <= st.length; guard++) {
-        used.add(s);
-        loop.push(...st[s].pts);
-        const y = st[s].Y, step = 0.02;
-        const dir = inL(M, at(y + step)) ? 1 : -1;
-        let best = -1, bd = Infinity;
-        st.forEach((t, k) => { let d = dir * (t.X - y); d = ((d % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI); if (d < bd) { bd = d; best = k; } });
-        const m = Math.max(2, Math.ceil(bd / Math.max(1e-3, Math.acos(Math.max(-1, 1 - tol / Math.max(E.a, 1e-9))))));
-        for (let i = 1; i < m; i++) loop.push(at(y + (dir * bd * i) / m));
-        if (best === s0 || best < 0 || used.has(best)) break;
-        s = best;
-      }
-      if (loop.length > 2) out.push(loop);
-    }
-    return out;
-  };
-  // (a loop holding E's center: halved first)
-  if (!inL(L, E.center)) return one(L);
-  const nx = -sa, ny = ca, out = [];
-  for (const sg of [1, -1]) {
-    const f = (q) => sg * ((q.x - E.center.x) * nx + (q.y - E.center.y) * ny), H = [];
-    for (let i = 0; i < L.length; i++) {
-      const P = L[i], Q = L[(i + 1) % L.length], fp = f(P), fq = f(Q);
-      if (fp >= 0) H.push(P);
-      if ((fp >= 0) !== (fq >= 0)) { const t = fp / (fp - fq); H.push({ x: P.x + (Q.x - P.x) * t, y: P.y + (Q.y - P.y) * t }); }
-    }
-    if (H.length > 2) out.push(...one(H));
+// A loop (an arc path) minus the ellipse E, EXACT (2026-12-09; was `convexMinusEllipse`, a polygon with E's arcs sampled): the
+// arc boolean of geometry.js (`subtractPolygon`, the crossings of arcs closed form or bisected to machine precision), E's own
+// arcs kept. A loop holding E's center is first halved by the line through it along E's long axis (each half: the loop minus the
+// half plane beyond, the same boolean): a loop cannot hold a hole in the skin's nonzero union.
+// A loop that encloses something: 3 points or more, or 2 with an arc (2026-12-09: a whole ellipse is 2 points with two half arcs;
+// the old `length > 2` filters dropped the single-image pieces, the calf's own circle among them)
+const okLoop = (L) => L.length > 2 || (L.length === 2 && L.some((q) => q.arc || q.bez));
+function loopMinusEllipse(L, E) {
+  // (the cut's two vertices on its SHORT axis (parameters PI / 2, 3 PI / 2): the halving line runs along its long axis, so it
+  // crosses the cut inside its arcs; with the vertices on that line (parameters 0, PI) the boolean met crossings exactly at
+  // vertices and joined stray pieces)
+  if (!(E.a > 0 && E.b > 0)) return [L];
+  const v0 = arcPoint(ellArc(E, 0, 0), Math.PI / 2), v1 = arcPoint(ellArc(E, 0, 0), 1.5 * Math.PI);
+  const C = [{ x: v0.x, y: v0.y, arc: ellArc(E, -Math.PI / 2, Math.PI / 2) }, { x: v1.x, y: v1.y, arc: ellArc(E, Math.PI / 2, 1.5 * Math.PI) }];
+  let parts = [L];
+  if (pointInLoop(E.center, L)) {
+    const ca = Math.cos(E.angle), sa = Math.sin(E.angle), B = 1e6, c = E.center;
+    const half = (sg) => [{ x: c.x - ca * B, y: c.y - sa * B }, { x: c.x + ca * B, y: c.y + sa * B }, { x: c.x + ca * B - sa * sg * B, y: c.y + sa * B + ca * sg * B }, { x: c.x - ca * B - sa * sg * B, y: c.y - sa * B + ca * sg * B }];
+    parts = [...subtractPolygon(L, half(1)), ...subtractPolygon(L, half(-1))];
   }
-  return out;
+  return parts.flatMap((P) => subtractPolygon(P, C)).filter(okLoop);
 }
 const ARC_TOL = 0.2, ARC_STEPS_MAX = 64, ENV_EPS = 0.75, EXEMPT_TOL = 1;   // (EXEMPT_TOL: canvas px, the fades' exempt hulls)   // (ARC_TOL: design px; 0.1 until 2026-12-02: every fill costs by the path's points)
 // `pts.edge`: the indices k whose segment to k + 1 is a hull EDGE (a straight common tangent), the others are arcs.
 // (`tol`: the arcs' tolerance, ARC_TOL by default; coarser for outlines only blurred (the fades' exempt hulls))
-function hullLoop(E, tol = ARC_TOL) {
+// EXACT (2026-12-09, the user: no polygonal lines): the hull's outline as an ARC PATH (geometry.js: each point may carry `arc`, the
+// exact edge into it): its common tangents straight, its stretches round an image that image's own elliptic arc. `pts.edge` (k:
+// the segment k -> k + 1 is a hull edge) as before. Fills, fades, charts and reuse carry the arcs exactly.
+// (an ellipse { center, a, b, angle } as an arc frame, from parameter t0 to t1)
+const ellArc = (e, t0, t1) => { const ca = Math.cos(e.angle), sa = Math.sin(e.angle); return { c: { x: e.center.x, y: e.center.y }, U: { x: e.a * ca, y: e.a * sa }, V: { x: -e.b * sa, y: e.b * ca }, t0, t1 }; };
+// (the point of ellipse e at normal angle n0 + d carrying the arc there from normal angle n0 (d signed: its turn of normal angle);
+// a point image (a = b = 0): the point alone)
+function ellArcTo(e, n0, d) {
+  const q = ellipsePoint(e, n0 + d);
+  if (!(e.a > 0 && e.b > 0) || !(Math.abs(d) > 1e-12)) return { x: q.x, y: q.y };
+  const p0 = ellipseParam(e, n0), p1 = ellipseParam(e, n0 + d), T = 2 * Math.PI;
+  let dp = (((p1 - p0) % T) + T) % T;
+  if (d < 0) dp = dp - T;
+  if (Math.abs(d) > T - 1e-9) dp = d > 0 ? T : -T;
+  else if (d > 0 && dp < 1e-12 && d > Math.PI) dp = T;
+  else if (d < 0 && dp > -1e-12 && d < -Math.PI) dp = -T;
+  return { x: q.x, y: q.y, arc: ellArc(e, p0, p0 + dp) };
+}
+function hullLoop(E) {
+  const H = hullSides(E), pts = [];
+  pts.edge = new Set();
+  if (!H.length) {   // (one image holds the others: its whole ellipse, two half arcs)
+    const e = E[0];
+    if (!(e.a > 0 && e.b > 0)) return pts;
+    const A = arcPoint(ellArc(e, 0, 0), 0), B = arcPoint(ellArc(e, 0, 0), Math.PI);
+    pts.push({ x: A.x, y: A.y, arc: ellArc(e, Math.PI, 2 * Math.PI) }, { x: B.x, y: B.y, arc: ellArc(e, 0, Math.PI) });
+    return pts;
+  }
+  const m = H.length;
+  for (let k = 0; k < m; k++) {
+    const e = H[k], g = H[(k + m - 1) % m], d = ((((e.t - g.t) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)) || 2 * Math.PI;
+    pts.edge.add(pts.length);
+    (pts.pair = pts.pair || {})[pts.length] = [e.i, e.j];   // (the edge's two ellipses, as indices into E)
+    const P = ellArcTo(E[e.i], g.t, d);   // (round e.i's image from the last edge's end to this edge's start)
+    pts.push({ x: e.p.x, y: e.p.y, arc: P.arc }, { x: e.q.x, y: e.q.y });
+  }
+  return pts;
+}
+// (the old SAMPLED hull outline: only the green envelopes' tracing (Debug, cleared outlines) reads points and edge indices)
+function hullLoopSampled(E, tol = ARC_TOL) {
   const H = hullSides(E), pts = [];
   pts.edge = new Set();
   // (BY TOLERANCE, 2026-12-02: was 12 points per radian whatever the size; the skin's path, about 3900 points, cost most of its
@@ -496,23 +524,68 @@ function chartMap(cb, basis, persp) {
   const hom = (p) => { const x = (p.x - cx) / s, y = -(p.y - cy) / s; return { X: M[0] * x + M[1] * y + M[2], Y: M[3] * x + M[4] * y + M[5], Z: M[6] * x + M[7] * y + M[8] }; };
   const out = (h) => ({ x: cx + (s * h.X) / h.Z, y: cy - (s * h.Y) / h.Z });
   const cut = (a, b) => { const t = (CHART_CLIP - a.Z) / (b.Z - a.Z); return { X: a.X + (b.X - a.X) * t, Y: a.Y + (b.Y - a.Y) * t, Z: CHART_CLIP }; };
+  // (ARCS (2026-12-09, exact lines): an arc whose whole ellipse stays in front of the clip maps to an ellipse arc (homographyEllipse:
+  // the image of c + U cos t + V sin t is projective in (cos t, sin t, 1)), its range read from its mapped ends and middle; an arc
+  // whose ellipse reaches the clip (its image no ellipse) is sampled there, its points clipped as any)
+  const lin = (v) => { const x = v.x / s, y = -v.y / s; return { X: M[0] * x + M[1] * y, Y: M[3] * x + M[4] * y, Z: M[6] * x + M[7] * y }; };
+  const mapArcH = (a) => {
+    const Hc = hom(a.c), HU = lin(a.U), HV = lin(a.V);
+    if (!(Hc.Z - Math.hypot(HU.Z, HV.Z) > CHART_CLIP)) return null;
+    const row = (h, k) => [h(HU, k), h(HV, k), h(Hc, k)];
+    const H = [row((q) => s * q.X + cx * q.Z), row((q) => -s * q.Y + cy * q.Z), row((q) => q.Z)];
+    const e = homographyEllipse(H);
+    if (!e) return null;
+    const P = (t) => out(hom(arcPoint(a, t)));
+    return arcThrough(e, P(a.t0), P((a.t0 + a.t1) / 2), P(a.t1));
+  };
+  // (L with its edges mapped: a point carries `m`, its mapped arc, where the arc maps whole; an arc whose ellipse reaches the clip
+  // and every CONIC edge (2026-12-09: exact, no samples) go through `homRuns`: the edge as homogeneous control points under the
+  // homography, cut exactly where it reaches the clip, each part an exact edge (`m`) on points with their real-screen `h`, marked
+  // `keep` (on the clip or in front: never cut again); a gap behind the clip keeps one point there, so the clipping below cuts it)
+  const hom3 = (q) => { const h = hom(q); return [s * h.X + cx * h.Z, -s * h.Y + cy * h.Z, h.Z]; };
+  const expand = (L, closed) => {
+    const o = [];
+    for (let k = 0; k < L.length; k++) {
+      const q = L[k], pv = L[(k + L.length - 1) % L.length], on = closed || k > 0, a = q.arc && on ? q.arc : null, z = q.bez && on ? q.bez : null;
+      const m = a && mapArcH(a);
+      if (m) { o.push({ x: q.x, y: q.y, m }); continue; }
+      if (a || z) {
+        const Qs = a ? arcHom(a.c, a.U, a.V, a.t0, a.t1, hom3) : [bezHom(pv, z, q, z.w, hom3)];
+        const its = Qs.flatMap((Q) => homRuns(Q, CHART_CLIP));
+        for (const it of its) {
+          const hh = { X: (it.h[0] - cx * it.h[2]) / s, Y: -(it.h[1] - cy * it.h[2]) / s, Z: it.h[2] };   // (back to hom's frame)
+          o.push({ hh, keep: it.in, scr: { x: it.x, y: it.y }, m: it.in && !it.start && it.edge ? it.edge : null });
+        }
+        if (!its.length || !its[its.length - 1].in) o.push({ x: q.x, y: q.y });   // (the edge ends behind the clip: its end point itself)
+        continue;
+      }
+      o.push({ x: q.x, y: q.y });
+    }
+    return o;
+  };
+  const hOf = (q) => q.hh || hom(q);
+  const outP = (q, h) => {
+    const p = q.scr ? { x: q.scr.x, y: q.scr.y } : out(h);
+    if (q.m) { if (q.m.arc) p.arc = q.m.arc; else if (q.m.bez) p.bez = q.m.bez; else if (q.m.c) p.arc = q.m; }
+    return p;
+  };
   const loop = (L) => {
-    const H = L.map(hom), o = [];
+    const X = expand(L, true), H = X.map(hOf), o = [];
     for (let k = 0; k < H.length; k++) {
-      const a = H[k], b = H[(k + 1) % H.length], ia = a.Z >= CHART_CLIP, ib = b.Z >= CHART_CLIP;
-      if (ia) o.push(out(a));
-      if (ia !== ib) o.push(out(cut(a, b)));
+      const k1 = (k + 1) % H.length, a = H[k], b = H[k1], ia = X[k].keep || a.Z >= CHART_CLIP, ib = X[k1].keep || b.Z >= CHART_CLIP;
+      if (ia) o.push(outP(X[k], a));
+      if (ia !== ib && !X[k].keep && !X[k1].keep) o.push(out(cut(a, b)));
     }
     if (L.tag) o.tag = L.tag;
     return o;
   };
   const line = (L) => {
-    const H = L.map(hom), runs = [];
+    const X = expand(L, false), H = X.map(hOf), runs = [];
     let cur = null;
     for (let k = 0; k < H.length; k++) {
-      const b = H[k], ib = b.Z >= CHART_CLIP;
-      if (k > 0) { const a = H[k - 1], ia = a.Z >= CHART_CLIP; if (ia !== ib) { const c = out(cut(a, b)); if (ia) { cur.push(c); runs.push(cur); cur = null; } else cur = [c]; } }
-      if (ib) (cur = cur || []).push(out(b));
+      const b = H[k], ib = X[k].keep || b.Z >= CHART_CLIP;
+      if (k > 0) { const a = H[k - 1], ia = X[k - 1].keep || a.Z >= CHART_CLIP; if (ia !== ib) { if (ia) { if (!X[k - 1].keep) cur.push(out(cut(a, b))); runs.push(cur); cur = null; } else cur = X[k].keep ? null : [out(cut(a, b))]; } }
+      if (ib) { if (cur) cur.push(outP(X[k], b)); else { const p = outP(X[k], b); delete p.arc; delete p.bez; cur = [p]; } }
     }
     if (cur) runs.push(cur);
     return runs.filter((q) => q.length > 1);
@@ -528,7 +601,7 @@ function chartMap(cb, basis, persp) {
 }
 // The model scene's OBJECTS per rig (names, cached on it): each foot (its skin's balls and its leg border ring) and each SEGMENT
 // (the parts its pieces name, plus each clear part's contact patch): these must be in front on its chart. `opt`: parts it uses
-// when they are (none since the knee pit quads went, 2026-12-06). `sweep`: the segment's swept rings (objects, read per frame)
+// when they are (none since the knee pit quads went, 2026-12-06).
 function rigObjects(r) {
   if (r.objsOf === r.balls) return r.objs;
   const ballBy = {}, ringBy = {};
@@ -540,19 +613,50 @@ function rigObjects(r) {
   for (const sd of ['L', 'R']) objs.push({ key: 'foot' + sd, names: new Set([...skinNames.filter((n) => n.endsWith(sd)), 'legBorder' + sd]), opt: new Set() });
   for (const S of r.segments || []) {
     const N = new Set([...(S.parts || []), ...(S.ends || [])]), opt = new Set();
-    let sweep = null;
     for (const P of S.pieces) {
       for (const k of ['between', 'hull']) if (P[k]) P[k].forEach((n) => N.add(n));
       if (P.patch) N.add(P.patch);
-      if (P.sweep) sweep = P.sweep;
     }
     for (const Z of [N, opt]) for (const n of [...Z]) { const c = clr(n); if (c && c.patch) Z.add(c.patch); }
     for (const n of N) opt.delete(n);
-    objs.push({ key: S.name, names: N, opt, sweep });
+    objs.push({ key: S.name, names: N, opt });
+  }
+  // EVERY SOLID HAS AN OWNER OBJECT (2026-12-09, the user: lines kept vanishing whenever a new body part began). A pair's line is
+  // built only by a job holding both its parts' images: the real camera, or the chart of an object it lies in. Objects were listed
+  // by hand (feet, leg segments), so a solid in none of them (the lower torso) or across two (a cheek to the thigh's top ring) was
+  // built by no job once a part needed a chart (the eye near it): its lines vanished. Now each solid is owned by the first object
+  // holding all its pairs' parts, else it is an object of its own (`solid`): built whole on its chart like any object.
+  // (A midline curve needs none: a 3D curve projected point by point is exact on any camera.) Those are Debug lines only so far (`debugOnly`: no chart sought with Debug off).
+  const solidOwner = {};
+  for (const S of r.solids || []) {
+    if (!S.sides) continue;
+    const N = new Set();
+    for (const q of S.sides) { N.add(q.a); N.add(q.b); for (const n of q.hull || []) N.add(n); }
+    const O = objs.find((o) => [...N].every((n) => o.names.has(n)));
+    if (O) { solidOwner[S.name] = O.key; continue; }
+    const key = 'solid:' + S.name;
+    objs.push({ key, names: N, opt: new Set(), solid: S.name, debugOnly: true });
+    solidOwner[S.name] = key;
+  }
+  r.solidOwner = solidOwner;
+  // (WHAT AN OBJECT DRAWS REACHES PAST ITS PARTS (2026-12-10, the user: shapes flickering in and out): a BENT side bulges off its
+  // chord, at most (L / 2) tan(turn) at its apex, the curve about BULGE_K of that; the chord is within the parts' sphere (L <= 2 R),
+  // so the drawn shape is within R (1 + BULGE_K tan(turn)). `grow` scales the object's culling sphere by that. The knee's curved
+  // front (`bend: 'flex'`, its ends turned up to FLEX_TURN and joined to its neighbors' outlines) reached 560 px into the view while
+  // the sphere of its two rings was already outside it: the knee vanished at once)
+  for (const O of objs) {
+    let g = 1;
+    for (const S of r.solids || []) for (const q of S.sides || []) {
+      if (!(O.names.has(q.a) || O.opt.has(q.a)) || !(O.names.has(q.b) || O.opt.has(q.b))) continue;
+      const turn = q.bend === 'flex' ? FLEX_TURN : Math.max(Math.abs(+q.bend || 0), Math.abs(+q.innerBend || 0)) * Math.PI / 180;
+      if (turn > 0) g = Math.max(g, 1 + BULGE_K * Math.tan(Math.min(turn, FLEX_TURN)), q.bend === 'flex' ? 2 : 1);   // (the knee's joins: about a quarter circle, R more)
+    }
+    O.grow = g;
   }
   r.objsOf = r.balls; r.objs = objs;
   return objs;
 }
+const BULGE_K = 0.45;   // (a bent side's apex height x this bounds its curve: the conic's middle is w / (1 + w) of the way, w <= 0.8)
 // MODEL SCENE REUSE (buildIllusionFrame, `r.kept`): the tolerance (canvas px) and counts (tools: built / kept rigs since start).
 const MODEL_REUSE_PX = 0.25;
 export const modelReuse = { on: true, built: 0, kept: 0, charts: [] };
@@ -1888,22 +1992,22 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
     for (const b of P) R = Math.max(R, Math.hypot(b.center.x - C.x, b.center.y - C.y, b.center.z - C.z) + b.radius);
     return { C, R: R * 1.05 };
   };
-  const offView = (P) => { if (!P.length) return true; const { C, R } = sphereOf(P), q = projector.toCamera(C); return q.z + R <= NEAR || frustum.outside(q, R); };
+  const offView = (P, grow = 1) => { if (!P.length) return true; const { C, R: R0 } = sphereOf(P), R = R0 * grow, q = projector.toCamera(C); return q.z + R <= NEAR || frustum.outside(q, R); };
   const jobs = [], bandMemo = new Map();
   for (const r of rigs) {
     // (OFF SCREEN: a rig whose balls' and rings' bounding sphere lies outside the view or behind the eye is not built; with Debug
     // on it always is: the red skeleton reaches far past the skin)
-    if (!debug.on && offView([...(r.balls || []), ...(r.rings || [])])) continue;
     const ballBy = {}, ringBy = {};
     for (const b of r.balls || []) ballBy[b.name] = b;
     for (const g of r.rings || []) ringBy[g.name] = g;
-    const swept = (name) => { const Sd = (r.solids || []).find((q) => q.name === name); return (Sd && Sd.sides && Sd.sides[0] && Sd.sides[0].sweep) || []; };
+    const partsOfO = (O) => { const parts = []; for (const n of O.names) { if (ballBy[n]) parts.push([ballBy[n], false]); else if (ringBy[n]) parts.push([ringBy[n], true]); } return parts; };
+    // (the whole rig off screen: every object's grown sphere (its bent lines' bulge, rigObjects `grow`) outside the view)
+    if (!debug.on && offView([...(r.balls || []), ...(r.rings || [])]) && rigObjects(r).every((O) => O.grow <= 1.05 || offView(partsOfO(O).map(([P]) => P), O.grow))) continue;
     const grp = { from: -1, n: 0 }, skip = new Set(), off = new Set(), charted = [];
     for (const O of rigObjects(r)) {
-      const parts = [];
-      for (const n of O.names) { if (ballBy[n]) parts.push([ballBy[n], false]); else if (ringBy[n]) parts.push([ringBy[n], true]); }
-      if (O.sweep) for (const g of swept(O.sweep)) parts.push([g, true]);
-      if (!debug.on && offView(parts.map(([P]) => P))) { skip.add(O.key); off.add(O); continue; }
+      if (O.debugOnly && !debug.on) continue;
+      const parts = partsOfO(O);
+      if (!debug.on && offView(parts.map(([P]) => P), O.grow || 1)) { skip.add(O.key); off.add(O); continue; }
       const cb = chartFor(parts, camPos, basis);
       if (cb === null) continue;
       skip.add(O.key);
@@ -1923,6 +2027,9 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
   modelReuse.charts = jobs.filter((j) => j.only).map((j) => j.only.key);   // (tools: this frame's charted objects)
   for (const job of jobs) {
     const { r } = job, projector = job.P.projector, projectPoint = job.P.projectPoint, depthOf = job.P.depthOf;
+    // (a point's screen in homogeneous coordinates [X, Y, Z] (x = X / Z, y = Y / Z), linear in it: exact images of 3D conics, homRuns)
+    const homOf = (pj) => (q) => { const c = pj.toCamera(q), { s, cx, cy } = pj.persp; return [s * c.x + cx * c.z, cy * c.z - s * c.y, c.z]; };
+    const camH = homOf(projector), realH = homOf(real.projector);
     if (job.grp.from < 0) job.grp.from = skeletons.length;
     const lastJob = --job.grp.n === 0;
     // (a part's margin in this job's view direction (CHARTS): images only from job.img (CHART_IMG, or a chart's own); a chart job projects its object's parts
@@ -1989,6 +2096,9 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
         if (e) ims[b.name] = e;
         continue;
       }
+      // (a POINT (rig.js `point`, 2026-12-09): its image a zero-size ellipse: hullSides' support is then the point's own, and
+      // ellipsePoint gives the point)
+      if (b.point) { const P = depthOf(b.center) > NEAR && projectPoint(b.center); if (P) ims[b.name] = { center: { x: P.x, y: P.y }, a: 0, b: 0, angle: 0, point: true }; continue; }
       const e = imgOf(b.center, b.axes || [[X, b.radius], [Y, b.radius], [Z, b.radius]]);   // (axes: a squashed ball, rig.js CLEAR)
       if (e) ims[b.name] = e;
     }
@@ -2039,27 +2149,19 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       const G = { ...g, center: { x: g.center.x + (H.x - g.center.x) * m, y: g.center.y + (H.y - g.center.y) * m, z: g.center.z + (H.z - g.center.z) * m }, radius: Math.max(1e-9, g.radius * (1 - m)) };
       if (marginOf(G, true) >= job.img) ringIms[g.name] = projectedCircleEllipse(G.center, G.radius, G, projectPoint); else delete ringIms[g.name];
     }
+    // (EXACT, 2026-12-09: the circle as four rational quadratic quarters, projected as homogeneous conics and cut exactly where it
+    // reaches the eye's plane (homRuns): its image there is a hyperbola or parabola, drawn as conic edges; the run through t = 0 joined)
+    const circlePaths = (c, U, V, t0, t1, H, lim, closed) => {
+      const start = { x: c.x + U.x * Math.cos(t0) + V.x * Math.sin(t0), y: c.y + U.y * Math.cos(t0) + V.y * Math.sin(t0), z: c.z + U.z * Math.cos(t0) + V.z * Math.sin(t0) };
+      const h = H(start), runs = homPaths(arcHom(c, U, V, t0, t1, H), lim, h[2] > lim ? { x: h[0] / h[2], y: h[1] / h[2] } : null);
+      if (closed && h[2] > lim && runs.length > 1) runs[0] = [...runs.pop(), ...runs[0].slice(1)];
+      return runs;
+    };
     const circleRuns = (c, R, u, v) => {
-      const N = 128, P = [];
-      for (let k = 0; k <= N; k++) {
-        const t = (k / N) * 2 * Math.PI, a = Math.cos(t) * R, b = Math.sin(t) * R;
-        const q = { x: c.x + u.x * a + v.x * b, y: c.y + u.y * a + v.y * b, z: c.z + u.z * a + v.z * b };
-        P.push({ q, z: depthOf(q) });
-      }
-      let cur = null;
-      for (let k = 0; k <= N; k++) {
-        const { q, z } = P[k];
-        if (k > 0 && (z > NEAR) !== (P[k - 1].z > NEAR)) {   // (crossing the plane: depth is linear along the chord)
-          const p0 = P[k - 1].q, f = (NEAR - P[k - 1].z) / (z - P[k - 1].z);
-          const m = projectPoint({ x: p0.x + (q.x - p0.x) * f, y: p0.y + (q.y - p0.y) * f, z: p0.z + (q.z - p0.z) * f });
-          if (cur) { cur.push(m); if (cur.length > 1) curves.push(cur); cur = null; } else cur = [m];
-        }
-        if (z > NEAR) (cur = cur || []).push(projectPoint(q));
-      }
-      if (cur && cur.length > 1) curves.push(cur);
+      for (const L of circlePaths(c, { x: u.x * R, y: u.y * R, z: u.z * R }, { x: v.x * R, y: v.y * R, z: v.z * R }, 0, 2 * Math.PI, camH, NEAR, true)) curves.push(L);
     };
     if (debug.on && !job.only) for (const g of r.rings || []) if (!ringIms[g.name] && depthOf(g.center) + g.radius > NEAR) circleRuns(g.center, g.radius, g.u, g.v);
-    if (debug.on && !job.only) for (const b of r.balls || []) if (!ims[b.name] && depthOf(b.center) + b.radius > NEAR) {
+    if (debug.on && !job.only) for (const b of r.balls || []) if (!b.point && !ims[b.name] && depthOf(b.center) + b.radius > NEAR) {
       const ex = camPos.x - b.center.x, ey = camPos.y - b.center.y, ez = camPos.z - b.center.z, d = Math.hypot(ex, ey, ez);
       if (d <= b.radius * 1.000001) continue;   // (the eye inside the ball)
       const n = { x: ex / d, y: ey / d, z: ez / d }, k = (b.radius * b.radius) / d;
@@ -2071,52 +2173,27 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
     }
     // (a part's image; none while it reaches the eye's plane: its object is then built on a chart, CHARTS)
     const imOf = (n) => ims[n] || ringIms[n] || null;
-    // A SWEEP's outline (rig.js `sweep`: rings, the first and last the end rings): the outline of the hull of their images where an
-    // IN-BETWEEN ring makes it (the largest support at each normal angle; ties go to the earlier ring, so coinciding rings show
-    // nothing), each run as a polyline from the end ring's point before it to the one after it; `innerAt(t)`: whether an in-between
-    // ring makes the outline at normal angle t (the end rings' straight joining lines are drawn where not: the fallback). Null when a
-    // ring reaches the eye's plane.
-    // (a SWEEP's rings, only as many as its outline needs (2026-12-06; Debug: all): the hull of k + 1 evenly spaced rings turning
-    // through th is off the whole sweep's by at most R (1 - cos(th / 2k)), R the end rings' image size: kept under SWEEP_TOL px;
-    // Debug too: the same outline to the eye)
-    const sweepSubset = (rs) => {
-      if (rs.length < 3) return rs;
-      const g0 = rs[0], g1 = rs[rs.length - 1], e0 = ringIms[g0.name], e1 = ringIms[g1.name];
-      if (!e0 || !e1) return rs;
-      const nz = (g) => { const n = { x: g.u.y * g.v.z - g.u.z * g.v.y, y: g.u.z * g.v.x - g.u.x * g.v.z, z: g.u.x * g.v.y - g.u.y * g.v.x }, l = Math.hypot(n.x, n.y, n.z) || 1; return { x: n.x / l, y: n.y / l, z: n.z / l }; };
-      const n0 = nz(g0), n1 = nz(g1), th = Math.acos(Math.max(-1, Math.min(1, Math.abs(n0.x * n1.x + n0.y * n1.y + n0.z * n1.z))));
-      const R = Math.max(e0.a, e1.a), half = Math.acos(Math.max(-1, 1 - SWEEP_TOL / Math.max(R, 1e-9)));
-      const k = Math.max(1, Math.min(rs.length - 1, Math.ceil(th / (2 * Math.max(half, 1e-9)))));
-      const out = [];
-      for (let i = 0; i <= k; i++) out.push(rs[Math.round((i * (rs.length - 1)) / k)]);
-      return out;
-    };
-    const sweepOutline = (rs0) => {
-      const es = [];
-      if (rs0.some((g) => marginOf(g, true) < job.img)) return null;
-      const rs = sweepSubset(rs0);
-      for (const g of rs) { if (marginOf(g, true) < job.img) return null; es.push(projectedCircleEllipse(g.center, g.radius, g, projectPoint)); }
-      const last = es.length - 1;
-      const argAt = (t) => {
-        let best = 0, bh = ellipseSupport(es[0], t);
-        for (let j = 1; j < es.length; j++) { const h = ellipseSupport(es[j], t); if (h > bh + 1e-6) { bh = h; best = j; } }
-        return best;
-      };
-      const N = 360, arg = new Int32Array(N);
-      for (let i = 0; i < N; i++) arg[i] = argAt((i / N) * 2 * Math.PI);
-      const inner = (i) => arg[i] > 0 && arg[i] < last, innerAt = (t) => { const j = argAt(t); return j > 0 && j < last; };
-      let s0 = -1;
-      for (let i = 0; i < N; i++) if (!inner(i)) { s0 = i; break; }
-      const pt = (i) => ellipsePoint(es[arg[i]], (i / N) * 2 * Math.PI);
-      if (s0 < 0) { const L = []; for (let i = 0; i <= N; i++) L.push(pt(i % N)); return { runs: [L], innerAt }; }
-      const runs = [];
-      let cur = null;
-      for (let k = 1; k <= N; k++) {
-        const i = (s0 + k) % N, ip = (s0 + k - 1) % N;
-        if (inner(i)) { if (!cur) cur = [pt(ip)]; cur.push(pt(i)); }
-        else if (cur) { cur.push(pt(i)); runs.push(cur); cur = null; }
-      }
-      return { runs, innerAt };
+    // THE KNEE's curved sides (rig.js SOLIDS `knee`, `bend: 'flex'`; 2026-12-09, the user: its two border rings joined by curved
+    // lines, no in-between rings): a side's bend in degrees, NEGATIVE (outward): half the angle the rings open by at the front (the
+    // knee's flex), times |V . u| (u the hinge axis, V toward the eye: the whole bend seen from the side, none from the front or
+    // back), times how much the side faces the knee's FRONT (its plane through the eye, `outlineFacing`, against the rings' mean
+    // front direction; 0 for the pit's side, ramped over FLEX_RAMP so it never switches)
+    const flexBendOf = (a, b, E) => {
+      const gA = ringOf[a], gB = ringOf[b], hA = gA && gA.hinge, hB = gB && gB.hinge;
+      if (!hA || !hB) return 0;
+      const u = hA.axis, perp = (w) => { const k = w.x * u.x + w.y * u.y + w.z * u.z; return { x: w.x - k * u.x, y: w.y - k * u.y, z: w.z - k * u.z }; };
+      const pA = perp({ x: hA.F.x - hA.H.x, y: hA.F.y - hA.H.y, z: hA.F.z - hA.H.z }), pB = perp({ x: hB.F.x - hB.H.x, y: hB.F.y - hB.H.y, z: hB.F.z - hB.H.z });
+      const lA = Math.hypot(pA.x, pA.y, pA.z), lB = Math.hypot(pB.x, pB.y, pB.z);
+      if (!(lA > 0 && lB > 0)) return 0;
+      const flex = Math.acos(Math.max(-1, Math.min(1, (pA.x * pB.x + pA.y * pB.y + pA.z * pB.z) / (lA * lB))));
+      const C = { x: (gA.center.x + gB.center.x) / 2, y: (gA.center.y + gB.center.y) / 2, z: (gA.center.z + gB.center.z) / 2 };
+      const V = { x: camPos.x - C.x, y: camPos.y - C.y, z: camPos.z - C.z }, vl = Math.hypot(V.x, V.y, V.z) || 1;
+      const along = Math.abs((V.x * u.x + V.y * u.y + V.z * u.z) / vl);
+      const fr = { x: pA.x / lA + pB.x / lB, y: pA.y / lA + pB.y / lB, z: pA.z / lA + pB.z / lB };   // (the knee's front, in the world)
+      const F0 = projector.toCamera(C), F1 = projector.toCamera({ x: C.x + fr.x, y: C.y + fr.y, z: C.z + fr.z });
+      const W = { x: F1.x - F0.x, y: F1.y - F0.y, z: F1.z - F0.z }, wl = Math.hypot(W.x, W.y, W.z) || 1;
+      const face = Math.max(0, Math.min(1, outlineFacing(E, { x: W.x / wl, y: W.y / wl, z: W.z / wl }) / FLEX_RAMP));
+      return -((flex * 180) / Math.PI / 2) * along * face;
     };
     const groupIms = (g) => g.map(imOf);   // (a hull's parts' images)
     // SHADING (rig.js SHADING): the whole color by how lit the object looks from the eye, and the dark / light fades' sizes and
@@ -2151,7 +2228,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       for (let i = 0; i < 96; i++) {
         const t = (2 * Math.PI * i) / 96, c = Math.cos(t), sn = Math.sin(t);
         const X = { x: g.center.x + (g.u.x * c + g.v.x * sn) * g.radius, y: g.center.y + (g.u.y * c + g.v.y * sn) * g.radius, z: g.center.z + (g.u.z * c + g.v.z * sn) * g.radius };
-        const nx = g.u.x * c / uu + g.v.x * sn / vv, ny = g.u.y * c / uu + g.v.y * sn / vv, nz = g.u.z * c / uu + g.v.z * sn / vv;
+        const { x: nx, y: ny, z: nz } = ringNormal(g, c, sn, uu, vv);
         const P = projectPoint(X);
         if (P) out.push({ x: P.x, y: P.y, front: nx * (camPos.x - X.x) + ny * (camPos.y - X.y) + nz * (camPos.z - X.z) > 0 });
       }
@@ -2170,16 +2247,12 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
     // EYE (2026-12-06, the user: the border at the patch is its camera-facing side, as at the border rings; chosen by which arc's
     // middle lay nearer the middle of the two parts' centers on screen, the thigh took the far arc, bent 106, pos -42, 145, -32,
     // yaw -315, pitch -62), ends left out)
+    // (EXACT, 2026-12-09: the arc returned as one point at its end carrying the arc; which way round still judged on samples)
     const innerArc = (P, t0, t1, g) => {
-      const arc = (dir) => {
-        let d = (((t1 - t0) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
-        if (dir < 0) d -= 2 * Math.PI;
-        const n = Math.max(6, Math.ceil(Math.abs(d) / 0.12)), out = [];
-        for (let k = 1; k < n; k++) out.push(ellipsePoint(P, t0 + (d * k) / n));
-        return out;
-      };
-      const A1 = arc(1), A2 = arc(-1);
-      return frontShare(g, A1) >= frontShare(g, A2) ? A1 : A2;
+      const span = (dir) => { let d = (((t1 - t0) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI); if (dir < 0) d -= 2 * Math.PI; return d; };
+      const probe = (d) => { const n = Math.max(6, Math.ceil(Math.abs(d) / 0.12)), out = []; for (let k = 1; k < n; k++) out.push(ellipsePoint(P, t0 + (d * k) / n)); return out; };
+      const d1 = span(1), d2 = span(-1);
+      return [ellArcTo(P, t0, frontShare(g, probe(d1)) >= frontShare(g, probe(d2)) ? d1 : d2)];
     };
     // (the outward normal angle of ellipse P at its boundary point q)
     const normalAt = (P, q) => {
@@ -2199,11 +2272,17 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
     // (BORDER RINGS ARE NO EDGE (the user): a part's fades are measured against its outline plus, past each of its border rings,
     // the ring's straight continuation away from the part (the hull of its image and its image moved RING_EXT body heights along
     // its axis): made from the ring alone, no neighbor's shape, so the part stays on its own; fades are clipped to its own fill)
-    const extOf = (rings, from) => rings.flatMap((rn) => {
+    // (WHICH WAY (2026-12-10, the user: at knee flex 0 the bands glowed round the knees): away from the part's own center, or
+    // TOWARD THE NEIGHBOR's across the ring, whichever lies farther off the ring's plane. A straight knee's center lies on both its
+    // rings (they coincide): by its own center alone both continuations went one way, the knee's fades saw an open edge on the
+    // other side at full strength, and the bands, mixing the knee as rendered there, glowed)
+    const extOf = (rings, from, names) => rings.flatMap((rn) => {
       const g = ringOf[rn];
       if (!g || !from || !g.u || !g.v) return [];
       const n = { x: g.u.y * g.v.z - g.u.z * g.v.y, y: g.u.z * g.v.x - g.u.x * g.v.z, z: g.u.x * g.v.y - g.u.y * g.v.x };
-      const nl = Math.hypot(n.x, n.y, n.z) || 1, sg = (g.center.x - from.x) * n.x + (g.center.y - from.y) * n.y + (g.center.z - from.z) * n.z >= 0 ? 1 : -1;
+      const nl = Math.hypot(n.x, n.y, n.z) || 1, off = (q) => ((q.x - g.center.x) * n.x + (q.y - g.center.y) * n.y + (q.z - g.center.z) * n.z) / nl;
+      const own = -off(from), nb = neighborOf(rn, names), nbOff = nb ? off(nb) : 0;
+      const sg = (Math.abs(nbOff) > Math.abs(own) ? nbOff : own) >= 0 ? 1 : -1;
       const k = RING_EXT * (r.height || 1) * sg / nl, c2 = { x: g.center.x + n.x * k, y: g.center.y + n.y * k, z: g.center.z + n.z * k };
       if (marginOf(g, true) < job.img) return [];
       // (the continuation shortened, if need be, to where it stays in front of the eye (this job's view): it reaches away from the
@@ -2217,15 +2296,21 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       }
       // (its arcs within EXEMPT_TOL: the fades only see it blurred, by sigma of a few px)
       const L = hullLoop([ringIms[g.name] || projectedCircleEllipse(g.center, g.radius, g, projectPoint), projectedCircleEllipse(c3, g.radius, g, projectPoint)], EXEMPT_TOL / fit);
-      if (!L || L.length < 3) return [];
-      let A = 0;   // (turned alike: the GPU fills the exempt loops as ONE nonzero union)
-      for (let i = 0; i < L.length; i++) { const p = L[i], q = L[(i + 1) % L.length]; A += p.x * q.y - q.x * p.y; }
-      return [A < 0 ? L.slice().reverse() : L];
+      if (!L || !okLoop(L)) return [];
+      return [loopArea2(L) < 0 ? revPath(L) : L];   // (turned alike: the GPU fills the exempt loops as ONE nonzero union; the exact area, arcs included)
     });
     // (a part's border rings and the point they are continued away from: a segment's `ends` from its parts' center; a foot's leg
     // border from its ankle)
-    const bordersOf = (names) => (names.foot ? extOf(['legBorder' + names.foot], r.joints['ankle' + names.foot])
-      : (() => { const S = (r.segments || []).find((U) => U.parts === names); return S ? extOf(S.ends || [], meanOf3(S.parts)) : []; })());
+    const bordersOf = (names) => (names.foot ? extOf(['legBorder' + names.foot], r.joints['ankle' + names.foot], names)
+      : (() => { const S = (r.segments || []).find((U) => U.parts === names); return S ? extOf(S.ends || [], meanOf3(S.parts), names) : []; })());
+    // (the center of the part across border ring rn from the part `names`: the other segment ending on it, or the foot at the leg
+    // border, or the shin seen from the foot)
+    const neighborOf = (rn, names) => {
+      const U = (r.segments || []).find((V) => V.parts !== names && (V.ends || []).includes(rn));
+      if (U) return meanOf3(U.parts);
+      if (rn.startsWith('legBorder') && !names.foot) return r.joints['ankle' + rn.slice(-1)] || null;
+      return null;
+    };
     // TEMPORARY (2026-12-06, the user: a green fade along the borders, to see them): per border ring, its HALF IN FRONT (the points
     // of the ring nearer the eye: the border, ringOrder) projected, a band BORDER_BAND x the fade's sigma wide either side of it (below: SEAMLESS);
     // the fade's mask is everything BUT that band (a big box and the band turned the other way: nonzero), so blurred it is the
@@ -2251,6 +2336,15 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
           const flip = (area(bandLoops[0]) > 0) === (area(A.box) > 0);   // (the outermost loop (first) wound against the box: a hole in it)
           return (mask = [A.box, ...bandLoops.map((L) => (flip ? L.slice().reverse() : L))]);
         } };
+        // (PER PIXEL (borderBands.pixel): the band as its exact front arc, the part's other border arc (its cut) and its reach on
+        // screen: the GPU computes the blurred band itself, no mask)
+        const oth = arcs.filter((B) => B !== A);
+        if (A.H && oth.every((B) => B.H)) {
+          let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+          for (const p of A.P) { x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x); y0 = Math.min(y0, p.y); y1 = Math.max(y1, p.y); }
+          const pad = A.w + 1.5 * A.th;   // (w and 3 sigma)
+          bd.band = { H: A.H, other: oth.length ? oth[0].H : null, w: A.w, sigma: A.th / 2, box: [x0 - pad, y0 - pad, x1 + pad, y1 + pad], mix: A.setMix || A.mix || null };
+        }
         const col = settled(A);
         if (col) bd.color = col;
         out.push(bd);
@@ -2273,20 +2367,35 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
         const h = Math.min(near(A.P, B.P), near(B.P, A.P)), u = Math.max(0, Math.min(1, h / (2 * Math.max(A.w, B.w)))), k = u * u * (3 - 2 * u);
         const M = mixHex(A.set || A.color, B.set || B.color, 0.5);
         A.set = mixHex(M, A.set || A.color, k); B.set = mixHex(M, B.set || B.color, k);
+        const mA = A.setMix || A.mix, mB = B.setMix || B.mix;   // (the mixes alike: the weights)
+        if (mA && mB) {
+          const Mm = blendMix(mA, mB, 0.5); A.setMix = blendMix(mA, Mm, k); B.setMix = blendMix(mB, Mm, k);
+          // (the sides as in each band's own mix; a part from the other band lies beyond this segment: on its side)
+          for (const [X, mX] of [[A, mA], [B, mB]]) { const own = mX.get(S.parts); for (const [n, e] of X.setMix) { const o = mX.get(n); e.side = o ? o.side : own ? own.side : 0; } }
+        }
       }
     };
     const settled = (A) => A.set || A.color;
+    const blendMix = (P, Q, k) => {   // (k P + (1 - k) Q, part by part)
+      const m = new Map();
+      for (const [n, e] of P) m.set(n, { w: k * e.w, tone: e.tone });
+      for (const [n, e] of Q) { const o = m.get(n); if (o) o.w += (1 - k) * e.w; else m.set(n, { w: (1 - k) * e.w, tone: e.tone }); }
+      return m;
+    };
     const arcOf = (rn) => {   // (a border ring's front arc on the real screen, its band's width and color: once a frame, both its parts)
       {
         const g = ringOf[rn];
-        if (!g || !g.u || !g.v || realDepthOf(g.center) <= NEAR) return null;
+        if (!g || !g.u || !g.v) return null;   // (its center may be behind the eye: the front arc's part in front still borders (2026-12-10))
         if (bandMemo.has(g)) return bandMemo.get(g);
         bandMemo.set(g, null);
         // (SEAMLESS (2026-12-06, the user: the two parts' greens differed at the border): the fade's strength at the border line is
         // the blurred band's peak, erf(w / (sigma sqrt 2)): with the band 1.2 sigma either side it was 0.77, so 23% of each part's
         // OWN tone showed through and the parts' tones differ. Now the band reaches BORDER_BAND sigma either side (peak 0.988:
         // the same green on both sides to about 1%), sigma narrowed by BORDER_SIGMA so the fade reaches as far as before)
-        const th = BORDER_SIGMA * BORDER_FADE * (r.height || 1) * realPP(g.center).scale, w = BORDER_BAND * th / 2;   // (th: 2 sigma, canvas px)
+        // (px per unit by the ring center's DISTANCE, as the fades (shadingNow): not by its depth along the view, which changed
+        // with the camera's turn alone)
+        const gd = Math.hypot(g.center.x - camPos.x, g.center.y - camPos.y, g.center.z - camPos.z) || 1;
+        const th = BORDER_SIGMA * BORDER_FADE * (r.height || 1) * real.projector.persp.s / gd, w = BORDER_BAND * th / 2;   // (th: 2 sigma, canvas px)
         // (BY DISTANCE FROM THE BORDER IN EVERY DIRECTION (2026-12-06, the user): a band along the ring's FRONT ARC only (the user:
         // only the part of a ring facing the eye matters), ROUND ENDS, then blurred: the blur falls off alike in every direction, so
         // skin leaving the border diagonally and along the outline is green too, and the round ends keep the green full where the
@@ -2297,7 +2406,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
         const ptAt = (t) => { const c = Math.cos(t) * g.radius, sn = Math.sin(t) * g.radius; return { x: g.center.x + g.u.x * c + g.v.x * sn, y: g.center.y + g.u.y * c + g.v.y * sn, z: g.center.z + g.u.z * c + g.v.z * sn }; };
         const faces = (t) => {
           const X = ptAt(t), c = Math.cos(t), sn = Math.sin(t);
-          const nx = g.u.x * c / uu + g.v.x * sn / vv, ny = g.u.y * c / uu + g.v.y * sn / vv, nz = g.u.z * c / uu + g.v.z * sn / vv;
+          const { x: nx, y: ny, z: nz } = ringNormal(g, c, sn, uu, vv);
           return nx * (camPos.x - X.x) + ny * (camPos.y - X.y) + nz * (camPos.z - X.z) > 0 && realDepthOf(X) > NEAR;
         };
         const fs = []; for (let i = 0; i < N; i++) fs.push(faces((2 * Math.PI * i) / N));
@@ -2306,18 +2415,46 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
         else for (let i = 0; i < N; i++) if (fs[i] && !fs[(i + N - 1) % N]) { let j = i; while (fs[(j + 1) % N] && j - i < N) j++; if (!best || j - i > best[1] - best[0]) best = [i, j]; }
         if (!best) return null;
         const edge = (x, y) => { for (let k = 0; k < 20; k++) { const m = (x + y) / 2; if (faces(m) === faces(x)) x = m; else y = m; } return (x + y) / 2; };
-        const step = (2 * Math.PI) / N, whole = best[1] - best[0] >= N;
-        const ta = whole ? 0 : edge(best[0] * step, (best[0] - 1) * step), tb = whole ? 2 * Math.PI : edge(best[1] * step, (best[1] + 1) * step);
+        const step = (2 * Math.PI) / N, whole0 = best[1] - best[0] >= N;
+        let ta = whole0 ? 0 : edge(best[0] * step, (best[0] - 1) * step), tb = whole0 ? 2 * Math.PI : edge(best[1] * step, (best[1] + 1) * step);
+        // (an arc reaching toward the eye's plane runs off to infinity on screen: its ends kept within a box CLIP_VIEWS views wide
+        // round the view (the band is far narrower), found by samples and bisection; none in it: no band)
+        {
+          const R0 = CLIP_VIEWS * Math.max(view.x1 - view.x0, view.y1 - view.y0), mx = (view.x0 + view.x1) / 2, my = (view.y0 + view.y1) / 2;
+          const inBox = (t) => { const X = ptAt(t); if (!(realDepthOf(X) > NEAR)) return false; const q = realPP(X); return Math.abs(q.x - mx) < R0 && Math.abs(q.y - my) < R0; };
+          const K = 64, ins = []; for (let i = 0; i <= K; i++) ins.push(inBox(ta + ((tb - ta) * i) / K));
+          const i0 = ins.indexOf(true), i1 = ins.lastIndexOf(true);
+          if (i0 < 0) return null;
+          const cut = (x, y) => { for (let k = 0; k < 30; k++) { const m = (x + y) / 2; if (inBox(m)) x = m; else y = m; } return x; };
+          const tAt = (i) => ta + ((tb - ta) * i) / K;
+          const na = i0 > 0 ? cut(tAt(i0), tAt(i0 - 1)) : ta, nb = i1 < K ? cut(tAt(i1), tAt(i1 + 1)) : tb;
+          ta = na; tb = nb;
+        }
+        const whole = whole0 && ta === 0 && tb === 2 * Math.PI;
         const P = [];
         // (steps: about w / 3 each on screen (the band is blurred over about w), 4 to 32)
         let len = 0; { let q = realPP(ptAt(ta)); for (let i = 1; i <= 8; i++) { const p2 = realPP(ptAt(ta + ((tb - ta) * i) / 8)); len += Math.hypot(p2.x - q.x, p2.y - q.y); q = p2; } }
         const nP = Math.max(4, Math.min(24, Math.ceil((1.5 * len) / Math.max(w, 1e-9))));   // (steps about 2 w / 3: w / 3 until 2026-12-06; the blur, about 0.4 w, hides them)
         for (let i = 0; i <= nP; i++) P.push(realPP(ptAt(ta + ((tb - ta) * i) / nP)));
+        // (the front arc EXACT, for the per-pixel bands (borderBands.pixel): the ring's image as a rational function of its own
+        // angle, screen (x, y) = (H0 . v, H1 . v) / (H2 . v), v = (1, cos t, sin t), t in [ta, tb] (camera space is linear in v, the
+        // projection divides by depth), on [ta, tb] all in front of the eye. Any ring: wholly in front (an ellipse), crossing the
+        // eye's plane (a hyperbola's branch), its center behind the eye. (2026-12-09..10: an ellipse fit [cx, cy, a, b, rot, lo, hi]
+        // when the whole ring was in front, else the old masks, and no band at all once the center was behind the eye: the thigh's
+        // top band vanished and the other switched to masks as the camera turned beside the thigh)
+        let H = null;
+        {
+          const pj = real.projector, s0 = pj.persp.s, pcx = pj.persp.cx, pcy = pj.persp.cy, E = camPos;
+          const Cc = pj.toCamera(g.center), Uc = pj.toCamera({ x: E.x + g.u.x * g.radius, y: E.y + g.u.y * g.radius, z: E.z + g.u.z * g.radius });
+          const Vc = pj.toCamera({ x: E.x + g.v.x * g.radius, y: E.y + g.v.y * g.radius, z: E.z + g.v.z * g.radius });
+          const row = (f) => [f(Cc), f(Uc), f(Vc)];
+          H = [...row((c) => s0 * c.x + pcx * c.z), ...row((c) => pcy * c.z - s0 * c.y), ...row((c) => c.z), ta, tb];
+        }
         // (the points within w of the arc, by its contour (marching squares over the arc's box, cells w / 6): the band is wide next
         // to the ring's curve on screen, so offset lines folded over themselves; loops wound with the inside on their left)
         const R = 4 * Math.max(view.x1 - view.x0, view.y1 - view.y0), cx = (view.x0 + view.x1) / 2, cy = (view.y0 + view.y1) / 2;
         const box = [{ x: cx - R, y: cy - R }, { x: cx + R, y: cy - R }, { x: cx + R, y: cy + R }, { x: cx - R, y: cy + R }];
-        const bd = { th, w, P, box };
+        const bd = { th, w, P, box, H };
         // (ITS COLOR (2026-12-06, the user): between two parts of the same base color, the MEAN of their two tones (each its flat
         // tone by its own angle between the light and the eye, as skinParts; not their fades): it shows the same on both sides, so
         // each part fades from that mean into its own tone. Parts of different base colors: the green, for now)
@@ -2328,7 +2465,26 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
             const { C } = meanOf(names), Ld = light.dir, vx = camPos.x - C.x, vy = camPos.y - C.y, vz = camPos.z - C.z, vl = Math.hypot(vx, vy, vz) || 1;
             return mixHex(shadeOf(color), litOf(color), (1 + (vx * Ld.x + vy * Ld.y + vz * Ld.z) / vl) / 2);
           };
-          bd.color = mixHex(toneAt(owners[0]), toneAt(owners[1]), 0.5);
+          const t0 = toneAt(owners[0]), t1 = toneAt(owners[1]);
+          bd.color = mixHex(t0, t1, 0.5);
+          // (its MIX (2026-12-10, the user): the parts it joins with their weights and flat tones: on the GPU the band shows the
+          // weighted mean of the parts AS RENDERED at each pixel, their own dark / light fades included (plan.js band recipes))
+          // (each with its SIDE of the front arc on screen (2026-12-10, `side`: +1 left of the arc's increasing angle, -1 right):
+          // the band CROSSFADES, the parts even on the border, each part's share falling off on the other side over the band's width
+          // (webgl2.js bandColor): an even mix across the whole band showed each part extrapolated on its neighbor's side, its fades
+          // along its ring's straight continuation's sides (pos 45, 99, -53, yaw 131, pitch -10, zoom 1.82, flex 96). The part on the
+          // EYE's side of the ring's plane covers the ring's image (ringOrder), so it lies on the arc's inner side)
+          let s0 = 0;
+          {
+            const tm = (ta + tb) / 2, X = ptAt(tm), pm = realPP(X), p2 = realPP(ptAt(tm + 1e-4));
+            const Xi = { x: g.center.x + (X.x - g.center.x) * 0.95, y: g.center.y + (X.y - g.center.y) * 0.95, z: g.center.z + (X.z - g.center.z) * 0.95 }, pi = realPP(Xi);
+            const inner = (-(p2.y - pm.y)) * (pi.x - pm.x) + (p2.x - pm.x) * (pi.y - pm.y) > 0 ? 1 : -1;
+            const n = { x: g.u.y * g.v.z - g.u.z * g.v.y, y: g.u.z * g.v.x - g.u.x * g.v.z, z: g.u.x * g.v.y - g.u.y * g.v.x };
+            const off = (q) => (q.x - g.center.x) * n.x + (q.y - g.center.y) * n.y + (q.z - g.center.z) * n.z;
+            const dAB = off(meanOf(owners[0].names).C) - off(meanOf(owners[1].names).C), e = off(camPos);
+            if (dAB && e) s0 = (dAB > 0) === (e > 0) ? inner : -inner;
+          }
+          bd.mix = new Map([[owners[0].names, { w: 0.5, tone: t0, side: s0 }], [owners[1].names, { w: 0.5, tone: t1, side: -s0 }]]);
         }
         bandMemo.set(g, bd);
         return bd;
@@ -2339,17 +2495,46 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
     const borderNames = () => new Set([...(r.segments || []).flatMap((S) => S.ends || []), 'legBorderL', 'legBorderR',
       // (and the knee CONTACT PATCHES (2026-12-06): the parts' border there is its arc facing the eye too)
       ...[...(r.balls || []), ...(r.rings || [])].map((O) => O.clear && O.clear.patch).filter(Boolean)]);
+    // (EXACT, 2026-12-09: a ring wholly in front draws each run as an ARC of its exact image (projectedCircleEllipse), between the
+    // front / back changes, each bisected; only a ring reaching the eye's plane is still sampled)
     const borderArcs = (g) => {
-      const uu = g.u.x * g.u.x + g.u.y * g.u.y + g.u.z * g.u.z || 1, vv = g.v.x * g.v.x + g.v.y * g.v.y + g.v.z * g.v.z || 1, N = 128, out = [];
-      let cur = null;
-      for (let i = 0; i <= N; i++) {
-        const t = (2 * Math.PI * i) / N, c = Math.cos(t), sn = Math.sin(t);
-        const X = { x: g.center.x + (g.u.x * c + g.v.x * sn) * g.radius, y: g.center.y + (g.u.y * c + g.v.y * sn) * g.radius, z: g.center.z + (g.u.z * c + g.v.z * sn) * g.radius };
-        if (realDepthOf(X) <= EYE_LIM) { cur = null; continue; }
-        const nx = g.u.x * c / uu + g.v.x * sn / vv, ny = g.u.y * c / uu + g.v.y * sn / vv, nz = g.u.z * c / uu + g.v.z * sn / vv;
-        const front = nx * (camPos.x - X.x) + ny * (camPos.y - X.y) + nz * (camPos.z - X.z) > 0, P = realPP(X);
-        if (!cur || cur.dashed === front) { if (cur) cur.pts.push(P); cur = { dashed: !front, pts: [P] }; out.push(cur); } else cur.pts.push(P);
+      const uu0 = g.u.x * g.u.x + g.u.y * g.u.y + g.u.z * g.u.z || 1, vv0 = g.v.x * g.v.x + g.v.y * g.v.y + g.v.z * g.v.z || 1;
+      const X3 = (t) => { const c = Math.cos(t), sn = Math.sin(t); return { x: g.center.x + (g.u.x * c + g.v.x * sn) * g.radius, y: g.center.y + (g.u.y * c + g.v.y * sn) * g.radius, z: g.center.z + (g.u.z * c + g.v.z * sn) * g.radius }; };
+      const fr = (t) => { const X = X3(t), n = ringNormal(g, Math.cos(t), Math.sin(t), uu0, vv0); return n.x * (camPos.x - X.x) + n.y * (camPos.y - X.y) + n.z * (camPos.z - X.z); };
+      const M = 128, ts = Array.from({ length: M }, (_, i) => (2 * Math.PI * i) / M);
+      if (ts.every((t) => realDepthOf(X3(t)) > EYE_LIM)) {
+        const E0 = projectedCircleEllipse(g.center, g.radius, g, realPP);
+        if (E0 && E0.a > 0 && E0.b > 0) {
+          const eC = ellArc(E0, 0, 0), roots = [];
+          for (let i = 0; i < M; i++) {
+            const a = ts[i], b = a + (2 * Math.PI) / M, fa = fr(a), fb = fr(b);
+            if ((fa > 0) !== (fb > 0)) { let lo = a, hi = b; for (let k = 0; k < 40; k++) { const m = (lo + hi) / 2; if ((fr(m) > 0) === (fa > 0)) lo = m; else hi = m; } roots.push((lo + hi) / 2); }
+          }
+          const run = (t0, t1) => {
+            const P0 = realPP(X3(t0)), P1 = realPP(X3(t1)), Pm = realPP(X3((t0 + t1) / 2));
+            if (Math.abs(t1 - t0) >= 2 * Math.PI - 1e-9) {   // (the whole ring: two halves)
+              const Ph = realPP(X3(t0 + Math.PI)), q1 = realPP(X3(t0 + Math.PI / 2)), q2 = realPP(X3(t0 + 1.5 * Math.PI));
+              return [{ x: P0.x, y: P0.y }, { x: Ph.x, y: Ph.y, arc: arcThrough(eC, P0, q1, Ph) }, { x: P0.x, y: P0.y, arc: arcThrough(eC, Ph, q2, P0) }];
+            }
+            return [{ x: P0.x, y: P0.y }, { x: P1.x, y: P1.y, arc: arcThrough(eC, P0, Pm, P1) }];
+          };
+          if (!roots.length) return [{ dashed: !(fr(0) > 0), pts: run(0, 2 * Math.PI) }];
+          return roots.map((r0, i) => { const r1 = i + 1 < roots.length ? roots[i + 1] : roots[0] + 2 * Math.PI; return { dashed: !(fr((r0 + r1) / 2) > 0), pts: run(r0, r1) }; });
+        }
       }
+      // (a ring reaching the eye's plane: EXACT too (2026-12-09): each run between the front / back changes as homogeneous conics,
+      // cut exactly at the eye's plane (homRuns: a hyperbola's or parabola's piece there))
+      const out = [], rts = [];
+      for (let i = 0; i < M; i++) {
+        const a = ts[i], b = a + (2 * Math.PI) / M, fa = fr(a), fb = fr(b);
+        if ((fa > 0) !== (fb > 0)) { let lo = a, hi = b; for (let k = 0; k < 40; k++) { const m = (lo + hi) / 2; if ((fr(m) > 0) === (fa > 0)) lo = m; else hi = m; } rts.push((lo + hi) / 2); }
+      }
+      const Ug = { x: g.u.x * g.radius, y: g.u.y * g.radius, z: g.u.z * g.radius }, Vg = { x: g.v.x * g.radius, y: g.v.y * g.radius, z: g.v.z * g.radius };
+      if (!rts.length) for (const pts of circlePaths(g.center, Ug, Vg, 0, 2 * Math.PI, realH, EYE_LIM, true)) out.push({ dashed: !(fr(0) > 0), pts });
+      rts.forEach((r0, i) => {
+        const r1 = i + 1 < rts.length ? rts[i + 1] : rts[0] + 2 * Math.PI, dashed = !(fr((r0 + r1) / 2) > 0);
+        for (const pts of circlePaths(g.center, Ug, Vg, r0, r1, realH, EYE_LIM, false)) out.push({ dashed, pts });
+      });
       return out.filter((a) => a.pts.length > 1);
     };
     // (`exempt`: a reused skin's kept loops, mapped when read)
@@ -2359,15 +2544,20 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       const { js, C } = meanOf(names);
       const vx = camPos.x - C.x, vy = camPos.y - C.y, vz = camPos.z - C.z, vl = Math.hypot(vx, vy, vz) || 1;
       const c = (vx * L.x + vy * L.y + vz * L.z) / vl, sn = Math.sqrt(Math.max(0, 1 - c * c));
-      const sh = { level: (1 + c) / 2, dir: { x: 0, y: 0 }, sin: sn, dark: 0, light: 0, exempt: [] };
-      // (its fades' size and direction at its center, or at its part farthest in front when the center is behind the eye)
-      let At = realDepthOf(C) > NEAR ? C : null;
-      if (!At) for (const p of js) if (realDepthOf(p) > NEAR && (!At || realDepthOf(p) > realDepthOf(At))) At = p;
-      if (At) {
-        const P0 = realPP(At), P1 = realPP({ x: At.x + L.x, y: At.y + L.y, z: At.z + L.z });
-        const dl = Math.hypot(P1.x - P0.x, P1.y - P0.y);
-        sh.dir = dl > 1e-9 ? { x: (P1.x - P0.x) / dl, y: (P1.y - P0.y) / dl } : { x: 0, y: 0 };
-        sh.dark = r.shading.dark * (1 - c) / 2 * P0.scale; sh.light = r.shading.light * sn * P0.scale;
+      const sh = { level: (1 + c) / 2, dir: { x: 0, y: 0 }, sin: sn, dark: 0, light: 0, exempt: [], names };   // (names: the part, for the bands' mixes)
+      // (its fades' size and direction at its center, from the EYE'S POSITION ONLY (2026-12-10, the user: turning the camera
+      // without moving it must not change a part's look): px per unit by the center's DISTANCE (px per unit at depth Z is s / Z:
+      // the center's depth along the view fell toward 0 as the camera turned it toward the screen's edge, a thigh beside the eye
+      // grew its fades 423 -> 1394 px over 27 degrees of yaw), the direction the light's part across the view ray to the center,
+      // in the camera's right / up (the image sphere's tangent there: no blow-up near the eye's plane, defined behind it too;
+      // the screen's own perspective direction differs only by the off-axis stretch). Before, a center behind the eye switched
+      // to the part farthest in front: the fades jumped (1394 -> 67 px, their direction flipped).)
+      if (vl > 1e-9) {
+        const Lc = real.projector.toCamera({ x: camPos.x + L.x, y: camPos.y + L.y, z: camPos.z + L.z }), Pc = real.projector.toCamera(C);
+        const wx = Pc.x / vl, wy = Pc.y / vl, wz = Pc.z / vl, lw = Lc.x * wx + Lc.y * wy + Lc.z * wz;
+        const px = Lc.x - lw * wx, py = -(Lc.y - lw * wy), dl = Math.hypot(px, py), scale = real.projector.persp.s / vl;
+        sh.dir = dl > 1e-9 ? { x: px / dl, y: py / dl } : { x: 0, y: 0 };
+        sh.dark = r.shading.dark * (1 - c) / 2 * scale; sh.light = r.shading.light * sn * scale;
         if (exempt) Object.defineProperty(sh, 'exempt', { get: exempt, configurable: true, enumerable: true });
         else { let ex = null; Object.defineProperty(sh, 'exempt', { get: () => ex || (ex = bordersOf(names)), configurable: true, enumerable: true }); }
       }
@@ -2439,7 +2629,8 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       }
       if (ok) {
         const from = skeletons.length;
-        const K = r.kept, mapL = (L) => { const o = L.map((q) => ({ x: M.a * q.x + M.c * q.y + M.e, y: M.b * q.x + M.d * q.y + M.f })); if (M.flip) o.reverse(); o.tag = L.tag; return o; };
+        const K = r.kept, mf = (q) => ({ x: M.a * q.x + M.c * q.y + M.e, y: M.b * q.x + M.d * q.y + M.f }), ml = (v) => ({ x: M.a * v.x + M.c * v.y, y: M.b * v.x + M.d * v.y });
+        const mapL = (L) => { let o = L.map((q) => (q.arc ? { ...mf(q), arc: mapArc(q.arc, mf, ml) } : q.bez ? { ...mf(q), bez: { ...mf(q.bez), w: q.bez.w } } : mf(q))); if (M.flip) o = revPath(o); o.tag = L.tag; return o; };   // (arcs mapped exactly: an affine map carries c, U, V)
         const sw = Math.sqrt(Math.abs(M.a * M.d - M.b * M.c));
         modelReuse.kept++;
         // (the loops, bands and exempt hulls are mapped only when read (Canvas 2D, tools): the GPU plan maps the kept skin's cached
@@ -2450,7 +2641,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
           const rec = { ...SEG_EMPTY, foot: G.sd, bones: i ? [] : r.bones, depth: depthNow(footNames[G.sd]), reuse: { K: G, M },
             shading: shadingNow(footNames[G.sd], once(() => G.exempt.map(mapL))) };
           Object.defineProperty(rec, 'skin', { get: skinG, enumerable: true });
-          Object.defineProperty(rec, 'textures', { get: once(() => G.textures.map((t) => ({ pts: t.pts.map((q) => ({ x: M.a * q.x + M.c * q.y + M.e, y: M.b * q.x + M.d * q.y + M.f })), widths: t.widths.map((w) => w * sw), color: t.color }))), enumerable: true });
+          Object.defineProperty(rec, 'textures', { get: once(() => G.textures.map((t) => ({ loop: mapL(t.loop), color: t.color }))), enumerable: true });
           skeletons.push(rec);
         });
         for (const G of K.segs || []) {   // (the SEGMENTS, kept with the foot: each its own record, mapped alike)
@@ -2464,25 +2655,166 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       }
     }
     modelReuse.built++;
-    for (const S of r.solids || []) {
+    // (the KNEE's solid last (`bend: 'flex'`): its curved sides join the thigh's and the shin's lines on its rings (`joinEnd`),
+    // which must be built first)
+    const solidsOrd = (r.solidsOrd && r.solidsOrd.of === r.solids) ? r.solidsOrd : (r.solidsOrd = Object.assign([...(r.solids || [])].sort((P, Q) => +!!(P.sides || []).some((d) => d.bend === 'flex') - +!!(Q.sides || []).some((d) => d.bend === 'flex')), { of: r.solids }));
+    // (THE NEIGHBORS' FREE ARC on ring R: the arc of R's image on the outline of the neighboring parts' fill (the knee's own pair
+    // left out), as { s, e } normal angles, the arc running from s to e with the angle increasing (hullSides: along increasing
+    // normals the hull passes from edge i to edge j, so an image's arc on a hull runs from the edge with j = it to the edge with
+    // i = it). Each piece of the part as its fill builds it (the leg's tier: full + growing hulls) leaves R's image uncovered on
+    // one arc: a hull piece its arc on the hull, a `between` pair the arc between its two paths' ends on the side away from the
+    // partner, a `patch` piece its hull with R; the whole image piece covers nothing more. The part's outline leaves R at the ENDS
+    // of their intersection, so each end is the outline line's end there, one per side, by construction: nothing is picked)
+    const TAU = 2 * Math.PI, md = (x) => ((x % TAU) + TAU) % TAU;
+    const freeArc = (R, skip) => {
+      const I = imOf(R), sd = R.slice(-1), t = 1 - legDetOf[sd];
+      if (!I) return null;
+      let arc = { s: 0, len: TAU };
+      const cut = (s0, l0) => {   // (intersect with the arc from s0 over l0; of two pieces the longer)
+        if (arc.len >= TAU) { arc = { s: s0, len: l0 }; return; }   // (the whole circle: no seam at its start)
+        const d = md(s0 - arc.s), ps = [];
+        if (d <= arc.len) ps.push({ s: s0, len: Math.min(l0, arc.len - d) });
+        if (d + l0 > TAU) ps.push({ s: arc.s, len: Math.min(arc.len, d + l0 - TAU) });
+        arc = ps.length ? ps.reduce((P, Q) => (Q.len > P.len ? Q : P)) : { s: arc.s, len: 0 };
+      };
+      // (the free stretch of I against a fill loop (plus the image X, filled with it): the loop's points ON I cut I into stretches;
+    // the longest whose middle is not covered (on the fill's outline, not inside it))
+    const freeIn = (I, X, loop) => {
+      const ca = Math.cos(I.angle), sa = Math.sin(I.angle), ts = [];
+      const onI = (q) => { const dx = q.x - I.center.x, dy = q.y - I.center.y, x = (dx * ca + dy * sa) / I.a, y = (-dx * sa + dy * ca) / I.b; return Math.abs(Math.hypot(x, y) - 1) < 1e-6; };
+      for (const q of loop) if (onI(q)) ts.push(md(normalAt(I, q)));
+      const inX = (q) => { const c2 = Math.cos(X.angle), s2 = Math.sin(X.angle), dx = q.x - X.center.x, dy = q.y - X.center.y, x = (dx * c2 + dy * s2) / X.a, y = (-dx * s2 + dy * c2) / X.b; return x * x + y * y < 1 - 1e-9; };
+      // (tested just OUTSIDE I (1e-3 of its size along the normal): a stretch the outline runs along has its middle ON the loop)
+      const eps = 1e-3 * Math.max(I.a, I.b);
+      const free = (t) => { const q0 = ellipsePoint(I, t), q = { x: q0.x + eps * Math.cos(t), y: q0.y + eps * Math.sin(t) }; return !pointInLoop(q, loop) && !inX(q); };
+      if (!ts.length) { if (!free(0)) cut(0, 0); return; }   // (I wholly covered, or wholly apart: no limit)
+      ts.sort((u, v) => u - v);
+      // (a stretch's MIDDLE along the image (its own parameter), not by normal angle: on a ring seen nearly edge-on the normals
+      // crowd at the tips, so the normal angle's middle fell on a tip, at the fill loop's corner, read free either way, and the
+      // longer, covered stretch won: the kneecap's line ran from the knee's front to its pit (2026-12-10, pos -19, 103, -112,
+      // yaw 85, pitch -16, knee 99: kneeAbove 2 px thick))
+      const mid = (t0, l) => {
+        const p0 = ellipseParam(I, t0); let d = md(ellipseParam(I, t0 + l) - p0);
+        if (l > Math.PI && d < 1e-9) d = TAU;
+        const p = p0 + d / 2;
+        return I.angle + Math.atan2(I.a * Math.sin(p), I.b * Math.cos(p));
+      };
+      let best = null;
+      for (let k = 0; k < ts.length; k++) {
+        const t0 = ts[k], l = k + 1 < ts.length ? ts[k + 1] - t0 : ts[0] + TAU - t0;
+        if (l > 1e-9 && (!best || l > best.l) && free(mid(t0, l))) best = { t0, l };
+      }
+      if (best) cut(best.t0, best.l); else cut(0, 0);
+    };
+    const onHull = (es, k) => {
+        const H = hullSides(es), a = H.find((E) => E.j === k), b = H.find((E) => E.i === k);
+        if (!a || !b) { if (H.length) cut(0, 0); return; }   // (R inside the hull: none of it free)
+        cut(a.t, md(b.t - a.t));
+      };
+      for (const G of r.segments || []) {
+        if (!(legDetOf[G.name.slice(-1)] > 0)) continue;
+        for (const P of [...G.pieces, ...(t > 0 ? G.grow || [] : [])]) {
+          if (P.hull && P.hull.includes(R)) {
+            const names = P.opt ? P.hull.filter((n) => !P.opt.includes(n) || imOf(n)) : P.hull, es = names.map(imOf);
+            if (P.slide) {
+              const F = ballOf[P.slide.from] || ringOf[P.slide.from], Tb = ballOf[P.slide.to];
+              if (F && Tb) {
+                const c = { x: F.center.x + (Tb.center.x - F.center.x) * t, y: F.center.y + (Tb.center.y - F.center.y) * t, z: F.center.z + (Tb.center.z - F.center.z) * t };
+                const axes = (Tb.axes || [[X, Tb.radius], [Y, Tb.radius], [Z, Tb.radius]]).map(([u, a]) => [u, Math.max(1e-9, a * t)]);
+                if (partMargin({ center: c, axes }, false, camPos, job.f) >= job.img) es.push(imgOf(c, axes));
+              }
+            }
+            if (es.every((e) => e)) onHull(es, names.indexOf(R));
+          } else if (P.between && P.between.includes(R) && P.between.join('|') !== skip) {
+            // (THE ARC THE FILL ITSELF LEAVES FREE: the loop the fill builds for this piece (the pair's three-part outline, else its
+            // two paths closed across the images, else the pair's hull), its own points on R's image splitting the image into
+            // stretches, the free one the stretch whose middle lies outside the loop and the other image. Before, the arc was read
+            // off the two paths, or the pair's hull when the pair had not exactly two, while the fill used the three-part outline
+            // whenever there was one: as the knee bent past 150 degrees the calf pair's paths went 2 -> 5, the fill stayed, and
+            // the knee's ends jumped 20 degrees round the ring (2026-12-10))
+            const key = P.between.join('|'), ps = pairPaths.get(key), po = pairOutline.get(key), X = imOf(P.between.find((n) => n !== R));
+            if (!X) continue;
+            const loop = po || (ps && ps.length === 2 && ps[0].length > 1 && ps[1].length > 1 ? [...ps[0], ...revPath(ps[1])] : null);
+            if (!loop) { onHull([I, X], 0); continue; }
+            freeIn(I, X, loop);
+          } else if (P.patch) {          } else if (P.patch) {
+            const O = ballOf[P.patch] || ringOf[P.patch], pn = O && O.clear && O.clear.patch;
+            const pair = G.pieces.find((Q) => Q.between && Q.between.includes(P.patch)), kr = pair && pair.between.find((n) => n !== P.patch);
+            if (kr === R && pn && ringIms[pn]) onHull([I, ringIms[pn]], 0);
+          }
+        }
+      }
+      return arc.len > 1e-9 && arc.len < TAU ? { s: arc.s, e: arc.s + arc.len } : null;
+    };
+    // (THE KNEE'S CURVED SIDE JOINS ITS NEIGHBORS' OUTLINES (2026-12-10, the user: at pos 6, 81, 36, yaw 259, pitch 3, knee 87 the
+    // kneecap's line met the leg's outline with a bump, the ring's own tight arc showing between the knee's end and the thigh's /
+    // shin's on the same ring; then: the outline lines come FIRST, the knee must meet them, and nothing may wobble as the eye moves).
+    // Each end is the end of the neighbors' FREE ARC on that ring (freeArc): going round the outline with the normal angle
+    // increasing, the neighbor's line arrives at the arc's start and the knee's line must leave there, so the knee side passing
+    // from A to B in that sense (hull edge i = A) ends on A at the arc's start, the other side at its end; likewise on B. Every end
+    // is tangent to the ring's image, and both lines run along the outline's own direction there (normal angle t: (-sin t, cos t)),
+    // so the join is tangent continuous. The curve: the cubic with those tangents (lengths L / (3 cos^2(phi / 4)), L the chord, phi
+    // the turn between them: a circular arc's for a symmetric turn, a third of the chord straight; defined for every turn), as exact
+    // conic pieces (conicFit). A tangent pointing INTO the leg (the knee pit's inner corner) has that part removed: the side runs
+    // straight into the crease instead of bowing in and leaving a notch between the rings. No free arc (a chart job building the
+    // knee alone; a ring inside a hull): the knee's own turned end.
+    // Tried first: picking a neighbor line per side (nearest end normal, a direction test, matching each pair's two lines to the
+    // knee's sides): the calf's two lines can both end on one side of the ring, and the picks flipped as the eye moved (jumps of
+    // 80-150 px over 0.3 degrees of orbit))
+    const joinSide = (a, b, A, B, E, bend) => {
+      const def = bentEnds(A, B, E, bend, FLEX_TURN), skip = a + '|' + b, fA = freeArc(a, skip), fB = freeArc(b, skip);
+      const fwd = E.i === 0;   // (the side passes A -> B with the normal angle increasing)
+      const tA = fA ? (fwd ? fA.s : fA.e) : def.tA, tB = fB ? (fwd ? fB.e : fB.s) : def.tB;
+      const sg = fwd ? 1 : -1, PA = ellipsePoint(A, tA), PB = ellipsePoint(B, tB);
+      const ux = PB.x - PA.x, uy = PB.y - PA.y, L = Math.hypot(ux, uy);
+      if (!(L > 1e-9)) return null;
+      // (outward: the chord's normal on the outline's outer side. Going round with the normal angle increasing, the outward normal
+      // is the direction of travel turned by -90 degrees (motion (-sin t, cos t), normal (cos t, sin t)); the side travels A -> B
+      // when fwd. By the side's own normal instead, the sign flipped wherever the chord stood square to it: jumps of 50-100 px)
+      const nx = (sg * uy) / L, ny = (-sg * ux) / L;
+      const out = (d) => { const k = d.x * nx + d.y * ny; return k >= 0 ? d : { x: d.x - k * nx, y: d.y - k * ny }; };
+      const dA = out({ x: -sg * Math.sin(tA), y: sg * Math.cos(tA) }), dB = out({ x: sg * Math.sin(tB), y: -sg * Math.cos(tB) });   // (dB: from B back into the curve)
+      const la = Math.hypot(dA.x, dA.y), lb = Math.hypot(dB.x, dB.y);
+      const phi = la > 1e-12 && lb > 1e-12 ? Math.acos(Math.max(-1, Math.min(1, -(dA.x * dB.x + dA.y * dB.y) / (la * lb)))) : 0;
+      const len = L / (3 * Math.cos(phi / 4) ** 2);
+      const C1 = { x: PA.x + len * dA.x, y: PA.y + len * dA.y }, C2 = { x: PB.x + len * dB.x, y: PB.y + len * dB.y };
+      const f = (t) => { const s1 = 1 - t; return { x: s1 * s1 * s1 * PA.x + 3 * s1 * s1 * t * C1.x + 3 * s1 * t * t * C2.x + t * t * t * PB.x, y: s1 * s1 * s1 * PA.y + 3 * s1 * s1 * t * C1.y + 3 * s1 * t * t * C2.y + t * t * t * PB.y }; };
+      return conicFit(f);
+    };
+    for (const S of solidsOrd) {
+      // (its OWNER object (rigObjects): a solid owned by an object of its own is built whole by that object's job: the real one
+      // while it is not on a chart, else its chart; a foot's or segment's chart keeps its own rule below (its parts' pairs))
+      const own = r.solidOwner && r.solidOwner[S.name], ownSolid = own && own.startsWith('solid:');
+      if (job.only ? (job.only.solid ? job.only.solid !== S.name : ownSolid) : ownSolid && job.skip.has(own)) continue;
       if (S.sides) {   // (its named pairs: the side of their own outline facing `away`)
-        for (const { a, b, away, cross, both, bend, round, outside, sweep, proxy, innerBend } of S.sides) {
+        for (const { a, b, away, cross, both, bend, round, outside, toward, proxy, innerBend, hull } of S.sides) {
           // (DEBUG ONLY: the blue lines; a BENT side shapes the skin: built while its region is needed; the leg's bent sides, which no
           // skin region uses yet, are debug only)
           // (a SEGMENT's `between` pair (rig.js SEGMENTS): built always, its sides bound the segment's fill)
           const segPair = (r.segPairs || (r.segPairs = new Set((r.segments || []).flatMap((S) => S.pieces.filter((P) => P.between).map((P) => P.between.join('|')))))).has(a + '|' + b);
           if (segPair && !debug.on && !(legDetOf[a.slice(-1)] > 0)) continue;   // (a simple / minimal leg: its parts are hulls, no sides)
           if (!debug.on && !segPair && (!bend || !need('bend', [a, b]) || !(r.skinBends || (r.skinBends = new Set((r.skin || []).filter((g) => g.bend).map((g) => g.bend.join('|'))))).has(a + '|' + b))) continue;
-          const sw = sweep && sweepOutline(sweep);
-          if (sw) for (const pts of sw.runs) { pts.tag = a + '|' + b; bends.push(pts); }
           if (job.only && !(job.names.has(a) && job.names.has(b))) continue;   // (a chart job: its object's pairs only)
           const A = imOf(a, b), B = imOf(b, a);
           if (!A || !B) continue;
-          if (sweep) {   // (the FALLBACK: each straight side joining the end rings where the sweep's curve doesn't make the outline)
-            for (const E of hullSides([A, B])) if (!(sw && sw.innerAt(E.t))) sides.push([E.p, E.q, S.name, a, b]);
+          if (cross) { for (const E of innerTangents(A, B)) sides.push([E.p, E.q, S.name, a, b]); continue; }
+          if (hull) {   // (2026-12-09, the lower torso: the pair's sides that are EDGES OF THE HULL of `hull`'s images on screen, each
+            // bent by `bend` (negative: outward, a bulge). The hull's outline turns smoothly with the view, so a line never snaps
+            // from one side to the other (as one picked by `away` does, seen along it): from the front the hips and the crotch,
+            // from the side the same pairs' front and back)
+            const Hs = hull.map((n) => imOf(n, a));
+            if (Hs.some((e) => !e)) continue;
+            const ia = hull.indexOf(a), ib = hull.indexOf(b), pairEs = hullSides([A, B]);
+            for (const H of hullSides(Hs)) {
+              if (!((H.i === ia && H.j === ib) || (H.i === ib && H.j === ia))) continue;
+              let E = null, bv = -Infinity;
+              for (const F of pairEs) { const v = Math.cos(F.t - H.t); if (v > bv) { bv = v; E = F; } }
+              if (!E) continue;
+              const pts = bend ? bentSide(A, B, E, bend, round) : [E.i === 0 ? E.p : E.q, E.i === 0 ? E.q : E.p];
+              pts.tag = a + '|' + b; bends.push(pts);
+            }
             continue;
           }
-          if (cross) { for (const E of innerTangents(A, B)) sides.push([E.p, E.q, S.name, a, b]); continue; }
           if (both) {   // (with `bend`: each of the two sides bent inward, as one picked side is below; the leg's calf)
             // (the knee's CONTACT, rig.js CLEAR (on the calf ball and the thigh's back ring): on the side facing the other part
             // (`clear.toward` projected: the outward normal most along it), the lines wrap the shared contact patch (below))
@@ -2490,11 +2822,11 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
             const cl = own(a) ? a : own(b) ? b : null, O = cl && own(cl), clr = O && O.clear, Ci = cl && (ims[cl] || ringIms[cl]);
             // (the foot's DETAIL straightens its lumps' bends as it shrinks; a SEGMENT's pair (the leg) by the LEG's detail (the shin's
             // size, rig.js SEG_DETAIL): tied to the foot's, the leg's curves straightened while the leg was still large on screen)
-            const Es = hullSides([A, B]), dk = segPair ? legDetOf[a.slice(-1)] : detailOf[a.slice(-1)], bd = bend * dk;
+            const flexed = bend === 'flex', Es = hullSides([A, B]), dk = segPair ? legDetOf[a.slice(-1)] : detailOf[a.slice(-1)], bd = (flexed ? 0 : bend) * dk;
             // (`innerBend`: the side facing the OTHER leg (toward -`outward` of the ring that has it, rig.js thighBack) bent by that
             // instead, so the two thighs' lines don't bulge into each other; blended by how much the side faces that way on screen
             // (its outward normal . the inward direction's image, over the ring's image size): no switching between views)
-            let bdOf = () => bd;
+            let bdOf = flexed ? (E) => flexBendOf(a, b, E) * dk : () => bd;
             const Ro = innerBend != null && bend && ((ringOf[a] && ringOf[a].outward && ringOf[a]) || (ringOf[b] && ringOf[b].outward && ringOf[b]));
             const Rim = Ro && ringIms[Ro.name], C0 = Rim && Ro.center;
             // (the weight IN 3D (2026-12-06): how much the side's plane through the eye (`outlineFacing`) faces the ring's inward
@@ -2588,7 +2920,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
                 const k = [F.i, F.j];
                 if (k.includes(2) && k.includes(ci)) {   // (patch - part)
                   const D = nearOf(Es, F.t);
-                  if (!backOf(F) && D && !used.has(D)) { const pts = direct(D); eP.set(F, (F.i === 2) === (ci === 1) ? pts : pts.slice().reverse()); continue; }
+                  if (!backOf(F) && D && !used.has(D)) { const pts = direct(D); eP.set(F, (F.i === 2) === (ci === 1) ? pts : revPath(pts)); continue; }
                   const E3 = nearOf(hullSides([Pt, Ci]), F.t);
                   if (!E3) continue;
                   // (its run: the ring - patch edge of the same three-part outline when there is one (the edge next to this one at
@@ -2600,11 +2932,11 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
                   // (a part not owning the patch goes round its inner arc, from the run's end to the curve's start)
                   const mid = ru.length && !ownsPatch(cl) ? innerArc(Pt, ru.t, normalAt(Pt, cur[0]), ringOf[clr.patch]) : [];
                   const all = [...ru, ...mid, ...cur];   // (knee ring -> patch -> part)
-                  paths.push(Ri === A ? all : all.slice().reverse());
+                  paths.push(Ri === A ? all : revPath(all));
                   push(cur);
-                  eP.set(F, F.i === 2 ? cur : cur.slice().reverse());
-                } else if (!k.includes(2)) { const D = nearOf(Es, F.t); if (D && !used.has(D)) { const pts = direct(D); eP.set(F, F.i === 0 ? pts : pts.slice().reverse()); } }   // (ring - part)
-                else { const ru = run(F.t); if (ru.length) eP.set(F, F.i === ri ? ru.slice() : ru.slice().reverse()); }   // (ring - patch: an edge of the outline whether the part shows or not; drawn only when the part
+                  eP.set(F, F.i === 2 ? cur : revPath(cur));
+                } else if (!k.includes(2)) { const D = nearOf(Es, F.t); if (D && !used.has(D)) { const pts = direct(D); eP.set(F, F.i === 0 ? pts : revPath(pts)); } }   // (ring - part)
+                else { const ru = run(F.t); if (ru.length) eP.set(F, F.i === ri ? ru.slice() : revPath(ru)); }   // (ring - patch: an edge of the outline whether the part shows or not; drawn only when the part
                 // was hidden, the shin's ring - patch line was missing where the calf showed beside it and the thigh cut the shin there
                 // (bent 107, pos -40, 138, -5, yaw 0, pitch -55))
               }
@@ -2627,10 +2959,9 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
                   const d = (((t1 - t0) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
                   if (Math.abs(d - dExp) > Math.PI) continue;   // (the bent ends overshoot each other: joined straight)
                   if (F.j === 2 && !own) { loop.push(...innerArc(e, t0, t1, ringOf[clr.patch])); continue; }
-                  const n = Math.max(2, Math.ceil(d / 0.08));
-                  for (let i = 1; i < n; i++) loop.push(ellipsePoint(e, t0 + (d * i) / n));
+                  loop.push(ellArcTo(e, t0, d));   // (round the image: its exact arc)
                 }
-                if (loop.length > 2) pairOutline.set(a + '|' + b, loop);
+                if (okLoop(loop)) pairOutline.set(a + '|' + b, loop);
               }
               continue;
             }
@@ -2640,7 +2971,10 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
               // the side drew nothing and its fill fell back to the pair's hull: the calf's curve unfilled, bent 152)
               const Pt0 = clr && clr.patch && ringIms[clr.patch];
               const via = viaPatch(E) && (() => { let bv = -Infinity; for (const F of hullSides([Pt0, Ci])) bv = Math.max(bv, Math.cos(F.t - E.t)); return bv > 0; })();
-              if (!via) { const pts = bentSide(A, B, E, bdOf(E), round); push(pts); paths.push(pts); continue; }
+              if (!via) {
+                const bd = bdOf(E), pts = (flexed && joinSide(a, b, A, B, E, bd)) || bentSide(A, B, E, bd, round, flexed ? FLEX_TURN : null);
+                push(pts); paths.push(pts); continue;
+              }
               // (the CONTACT PATCH (rig.js CLEAR, a flat ring shared by both parts): the straight side from the knee ring to it (their
               // common tangent on this side: the normal nearest this side's), then the bent curve from it to the part (their common
               // tangent on this side, bent); the patch's own arc between is its purple outline. Both parts wrap the same patch,
@@ -2658,7 +2992,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
                 // the arc between); oriented from the knee ring, then from a)
                 const cur = bentSide(Pt, Ci, E3, bdOf(E), round);   // (patch -> the clear part)
                 const run = E2 ? (E2.i === 0 ? [E2.p, E2.q] : [E2.q, E2.p]) : [], all = [...run, ...cur];   // (knee ring -> patch -> part)
-                paths.push(Ri === A ? all : all.slice().reverse());
+                paths.push(Ri === A ? all : revPath(all));
                 push(cur);
               }
               // (bent at BOTH ends as any bent side: the patch's end turned round the patch, so the curve leaves it tangent to its
@@ -2674,7 +3008,8 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
             const cc = C ? C.center : P3 && depthOf(P3) > NEAR ? projectPoint(P3) : null;
             if (!cc) continue;
             let bs = Infinity;
-            for (const E of hullSides([A, B])) { const v = Math.cos(E.t) * (cc.x - E.p.x) + Math.sin(E.t) * (cc.y - E.p.y); if (v < bs) { bs = v; best = E; } }
+            // (`toward` (2026-12-09): the other way, the side with `outside`'s center the LEAST inside it: the side facing it)
+            for (const E of hullSides([A, B])) { const v = (toward ? -1 : 1) * (Math.cos(E.t) * (cc.x - E.p.x) + Math.sin(E.t) * (cc.y - E.p.y)); if (v < bs) { bs = v; best = E; } }
           } else {
           const W0 = projector.toCamera(r.joints[a]), W1 = projector.toCamera({ x: r.joints[a].x + away.x, y: r.joints[a].y + away.y, z: r.joints[a].z + away.z });
           const W = { x: W1.x - W0.x, y: W1.y - W0.y, z: W1.z - W0.z };
@@ -2687,13 +3022,22 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
           if (best && bend) {   // (BENT inward: rig.js LUMP_BEND; drawn as a curve in `bends`, its points kept for the skin)
             const pts = bentSide(A, B, best, bend * detailOf[a.slice(-1)], round);   // (straightening as the detail goes)
             pts.tag = a + '|' + b; bends.push(pts); bentOf.set(a + '|' + b, pts);   // (tag: for tools)
-          } else if (best) { sides.push([best.p, best.q, S.name, a, b]); picked.set(sideKey(a, b, away), best); }
+          } else if (best) { sides.push([best.p, best.q, S.name, a, b]); if (away) picked.set(sideKey(a, b, away), best); }   // (an `outside` / `toward` pick has no away)
         }
         continue;
       }
       const names = [...S.balls, ...S.rings], es = groupIms(names), parts = names.map((n, k) => [n, es[k]]);
       if (parts.some(([, e]) => !e)) continue;   // (a part behind the eye)
       for (const { i, j, p, q } of hullSides(parts.map(([, e]) => e))) sides.push([p, q, S.name, parts[i][0], parts[j][0]]);   // (its solid and parts: for tools)
+    }
+    // MIDLINE CURVES (2026-12-09, debug, blue; rig.js MIDLINES): each 3D conic arc (rational quadratic Bezier a, x, b, weight w)
+    // sampled and projected; not drawn while any of it is behind the eye
+    if (debug.on && !job.only) for (const M of r.midCurves || []) {
+      // (a 3D curve: its image EXACT (2026-12-09): the rational quadratic's control points as homogeneous conics (the weight times
+      // the control point's depth over the ends'), cut exactly where it reaches the eye's plane: an ellipse arc, a parabola or a
+      // hyperbola piece, conic edges)
+      const ha = camH(M.a);
+      for (const L of homPaths([bezHom(M.a, M.x, M.b, M.w, camH)], NEAR, ha[2] > NEAR ? { x: ha[0] / ha[2], y: ha[1] / ha[2] } : null)) { L.tag = M.name; bends.push(L); }
     }
     // OUTLINES (green, dashed): per { ball, from } the arc of ball's image between the two joining lines' ends (the stretch of
     // normal angles where ball's support is the larger: from the edge entering it to the edge leaving it), as its own parameter
@@ -2797,10 +3141,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
         if (f <= 0) continue;   // (the knuckle ends' line passes the chord: no room for a web)
         if (f < 1 && w / (1 + w) > f) w = f / (1 - f);
       }
-      for (let n = 0; n <= 32; n++) {
-        const t = n / 32, a = (1 - t) * (1 - t), b = 2 * w * t * (1 - t), c = t * t, d = a + b + c;
-        pts.push({ x: (a * A.x + b * X.x + c * B.x) / d, y: (a * A.y + b * X.y + c * B.y) / d });
-      }
+      pts.push(...conicPath(A, X, B, w));   // (EXACT, 2026-12-09: an ellipse arc, as an arc path)
       webbing.push(pts);   // (drawn BLUE, with the solids' sides)
       if (ims[ka] && ims[kb]) { const W = [...pts, ims[kb].center, ims[ka].center]; W.tag = 'web ' + ka + ' ' + kb; webRegions.push(W); }   // (for the skin fill: closed through the knuckles' centers; none for a knuckle with no image)
     }
@@ -2818,15 +3159,11 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       // (BOTH sides, the user: one each side of the crossing; `toward` no longer picks)
       const two = [];
       for (const [P, Q] of [[L1.p, L2.q], [L2.p, L1.q]]) {
-        const pts = [];
-        for (let n = 0; n <= 32; n++) {
-          const t = n / 32, a = (1 - t) * (1 - t), b = 2 * round * t * (1 - t), c = t * t, d = a + b + c;
-          pts.push({ x: (a * P.x + b * C.x + c * Q.x) / d, y: (a * P.y + b * C.y + c * Q.y) / d });
-        }
+        const pts = conicPath(P, C, Q, round);   // (EXACT, 2026-12-09: an ellipse arc, as an arc path)
         webbing.push(pts);   // (blue, with the webbing)
         two.push(pts);
       }
-      crossOf.set(na + '|' + nb, [...two[0], ...[...two[1]].reverse()]);   // (the skin between them: one curve out, the other back)
+      crossOf.set(na + '|' + nb, [...two[0], ...revPath(two[1])]);   // (the skin between them: one curve out, the other back)
     }
     // A toe's side run is WEBBED (faces its neighbor) when the neighbor's neck center lies beyond the run's line, on its outward
     // side (the hull edge's normal angle t): seen from above one side of each inner toe; seen from the side neither (the neighbor
@@ -2956,7 +3293,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       const joinedSet = new Set(joined || []);
       // (balls or rings; one crossing the eye's plane: its stand-in toward a part in front, groupIms)
       const named = (typeof envelope[0] === 'string' ? [envelope] : envelope).map((g) => [g, groupIms(g)]).filter(([, es]) => es.every((e) => e));
-      const loops = named.map(([g, es]) => { const L = hullLoop(es); L.names = g; return L; }), cuts = minus.map(groupIms).filter((g) => g.every((e) => e)).map(hullLoop);
+      const loops = named.map(([g, es]) => { const L = hullLoopSampled(es); L.names = g; return L; }), cuts = minus.map(groupIms).filter((g) => g.every((e) => e)).map((es) => hullLoopSampled(es));
       if (withWebs) for (const { pts, close } of webParts) {
         const a = ims[close[0]], b = ims[close[1]];
         if (!a || !b) continue;
@@ -3040,17 +3377,13 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
         if (es.every((e) => e)) { const L = hullLoop(es); L.tag = 'grow ' + sd; skin.push(L); }
       }
     }
-    for (const L of skin) {
-      let A = 0;
-      for (let k = 0; k < L.length; k++) { const p = L[k], q = L[(k + 1) % L.length]; A += p.x * q.y - q.x * p.y; }
-      if (A < 0) L.reverse();
-    }
+    skin.forEach((L, k) => { if (loopArea2(L) < 0) skin[k] = revPath(L); });   // (turned alike: the exact area, arcs included)
     // SEGMENTS (rig.js SEGMENTS: the leg's shin, knee and thigh, each filled SEPARATELY): each one's loops, from its pieces (each
     // loop turned the same way, filled nonzero), drawn as its own skin (depth, shading, fades) after the foot's record
     const segLoops = [];
     for (const S of r.segments || []) {
       if (!wants(S.name)) continue;   // (skipped, or another job's)
-      const loops = [], add = (L, tag) => { if (L && L.length > 2) { L.tag = tag; loops.push(L); } };
+      const loops = [], add = (L, tag) => { if (L && okLoop(L)) { L.tag = tag; loops.push(L); } };
       let cut = null;   // (the patch's image, when this part does not own it)
       // (the LEG's TIER, rig.js SEG_DETAIL: full (+ the growing hulls while morphing), simple, minimal)
       const sd = S.name.slice(-1), dL = legDetOf[sd], mL = legMinOf[sd], t = 1 - dL;
@@ -3078,7 +3411,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
           if (po) { add(hullLoop([es[0]]), 'part ' + P.between[0]); add(hullLoop([es[1]]), 'part ' + P.between[1]); add(po.slice(), 'between ' + P.between.join(' ')); }
           else if (ps && ps.length === 2 && ps[0].length > 1 && ps[1].length > 1) {
             add(hullLoop([es[0]]), 'part ' + P.between[0]); add(hullLoop([es[1]]), 'part ' + P.between[1]);
-            add([...ps[0], ...ps[1].slice().reverse()], 'between ' + P.between.join(' '));
+            add([...ps[0], ...revPath(ps[1])], 'between ' + P.between.join(' '));
           } else add(hullLoop(es), 'hull ' + P.between.join(' '));   // (no two sides: one image inside the other)
         } else if (P.patch) {
           // (the part's KNEE RING and the patch together (2026-12-06, the user: the shin did not use its knee ring - patch line, bent
@@ -3090,9 +3423,6 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
           const R = kr && ringIms[kr], Pp = pn && ringIms[pn];
           if (Pp) add(hullLoop(R ? [R, Pp] : [Pp]), 'patch ' + pn);
           if (Pp && !ownsPatch(P.patch)) cut = Pp;
-        } else if (P.sweep) {
-          const Sd = (r.solids || []).find((q) => q.name === P.sweep), rs = Sd && Sd.sides && Sd.sides[0] && Sd.sides[0].sweep;
-          if (rs && rs.every((g) => marginOf(g, true) >= job.img)) add(hullLoop(sweepSubset(rs).map((g) => projectedCircleEllipse(g.center, g.radius, g, projectPoint))), 'sweep ' + P.sweep);
         }
       }
       // (THE PART NOT OWNING THE PATCH HAS ITS IMAGE CUT OUT OF EVERY PIECE (2026-12-06, the user: bent 109, pos -49, 148, 3, yaw -2,
@@ -3102,29 +3432,25 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       // ring lies outermost on screen, far arcs included: only the cut keeps the two parts apart there. The image as a polygon
       // within about ARC_TOL)
       // (The cut is the image shrunk by CUT_IN px, so no piece's edge lies ON it (the patch piece shares the patch's arc). Only the
-      // CONVEX pieces (images, hulls: `convexMinusEllipse`); a `between` piece is bounded by the pair's paths, which already go
+      // CONVEX pieces (images, hulls: `loopMinusEllipse`); a `between` piece is bounded by the pair's paths, which already go
       // round the patch (a general polygon boolean there, its path within CUT_IN of the cut, traced the patch as a loop of its own))
       if (cut) {
         const CUT_IN = 0.1, ce = { center: cut.center, a: Math.max(1e-6, cut.a - CUT_IN), b: Math.max(1e-6, cut.b - CUT_IN), angle: cut.angle };
         const out = [];
         for (const L of loops) {
           if (/^between /.test(L.tag)) { out.push(L); continue; }
-          for (const M of convexMinusEllipse(L, ce, ARC_TOL)) { M.tag = L.tag; out.push(M); }
+          for (const M of loopMinusEllipse(L, ce)) { M.tag = L.tag; out.push(M); }
         }
         loops.length = 0;
         loops.push(...out);
       }
-      for (const L of loops) {
-        let A = 0;
-        for (let k = 0; k < L.length; k++) { const p = L[k], q = L[(k + 1) % L.length]; A += p.x * q.y - q.x * p.y; }
-        if (A < 0) L.reverse();
-      }
+      loops.forEach((L, k) => { if (loopArea2(L) < 0) loops[k] = revPath(L); });
       segLoops.push({ S, loops });
     }
     // NAILS (rig.js NAIL / NAILS): per toe the visible nail: two straight 3D EDGES (from its start on the cone from the neck ball
     // to the tip ball, to the free edge's ends on the tip ball) and the FREE EDGE, a screen parabola between those ends through
     // the projected middle point; green Debug lines and darker-skin TEXTURE LINES, each kept where its band lies inside the toe
-    const nails = [], textures = [];   // (textures: rendered texture lines, { pts, widths (design units), color })
+    const nails = [], textures = [];   // (textures: rendered texture lines, { loop (an arc path: the band), color })
     const sub3 = (a, b) => ({ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }), dot3 = (a, b) => a.x * b.x + a.y * b.y + a.z * b.z;
     const unit3 = (a) => { const l = Math.hypot(a.x, a.y, a.z) || 1; return { x: a.x / l, y: a.y / l, z: a.z / l }; };
     const lerp3 = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t });
@@ -3175,10 +3501,10 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
         const pa = pt(sa).p, pb = pt(sb2).p;
         if (!front(pa) || !front(pb)) continue;
         nails.push([projectPoint(pa), projectPoint(pb)]);
-        if (g > 0) {
-          const pts = [], widths = [];
-          for (let k = 0; k <= 8; k++) { const q = projectPoint(pt(sa + ((sb2 - sa) * k) / 8).p); pts.push(q); widths.push(N.line.width * g * q.scale); }
-          textures.push({ pts, widths, color: N.line.color, on: ims[N.toe], sd: N.toe.slice(-1) });
+        if (g > 0) {   // (EXACT (2026-12-09): a straight 3D line's image is straight and its px per unit (1 / depth) affine along it,
+          // so the band's sides are the straight lines between its ends' offsets: two points)
+          const q0 = projectPoint(pa), q1 = projectPoint(pb);
+          textures.push({ loop: bandLoop([q0, q1], [N.line.width * g * q0.scale, N.line.width * g * q1.scale]), color: N.line.color, on: ims[N.toe], sd: N.toe.slice(-1) });
         }
       }
       // the FREE EDGE: the curve's parameter t stands for the angle psi = -w + 2 w t round the free edge's circle on the tip ball.
@@ -3199,16 +3525,17 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
           const curve = (t) => { const a = (1 - t) * (1 - t), b = 2 * t * (1 - t), c = t * t; return { x: a * P.x + b * C.x + c * Q.x, y: a * P.y + b * C.y + c * Q.y }; };
           const t0 = (lo + w) / (2 * w), t1 = (hi + w) / (2 * w);
           const shift = (ps, t, cut) => { if (!cut) return { x: 0, y: 0 }; const S = at3(ps); if (!front(S)) return { x: 0, y: 0 }; const s = projectPoint(S), c = curve(t); return { x: s.x - c.x, y: s.y - c.y }; };
-          const d0 = shift(lo, t0, lo > -w), d1 = shift(hi, t1, hi < w), pts = [];
-          const n = Math.max(2, Math.ceil(24 * (t1 - t0)));
-          for (let k = 0; k <= n; k++) {
-            const f = k / n, c = curve(t0 + (t1 - t0) * f);
-            pts.push({ x: c.x + d0.x * (1 - f) + d1.x * f, y: c.y + d0.y * (1 - f) + d1.y * f });
-          }
-          nails.push(pts);
-          if (g > 0) {   // (the TEXTURE LINE: the same curve, each sample's width from its own 3D point)
-            const widths = pts.map((_, k) => { const S = at3(lo + (hi - lo) * (k / n)); return front(S) ? N.line.width * g * projectPoint(S).scale : 0; });
-            textures.push({ pts, widths, color: N.line.color, on: ims[N.toe], sd: N.toe.slice(-1) });   // (on: the outline it lies in, for tools)
+          const d0 = shift(lo, t0, lo > -w), d1 = shift(hi, t1, hi < w);
+          // (EXACT (2026-12-09): the drawn part is the parabola's stretch t0..t1 (its control points by blossoming) plus a shift
+          // linear along it, which is a parabola again (the shift's own control point the mean of its ends'): one conic edge, w 1)
+          const bl = (u, v) => { const k0 = (1 - u) * (1 - v), k1 = (1 - u) * v + u * (1 - v), k2 = u * v; return { x: k0 * P.x + k1 * C.x + k2 * Q.x, y: k0 * P.y + k1 * C.y + k2 * Q.y }; };
+          const A0 = bl(t0, t0), X0 = bl(t0, t1), B0 = bl(t1, t1);
+          const A = { x: A0.x + d0.x, y: A0.y + d0.y }, X = { x: X0.x + (d0.x + d1.x) / 2, y: X0.y + (d0.y + d1.y) / 2 }, B = { x: B0.x + d1.x, y: B0.y + d1.y };
+          nails.push([A, bezEdge(A, X, B, 1)]);
+          if (g > 0) {   // (the TEXTURE LINE: its middle the same parabola, its width at each point from its own 3D point; sides fitted conics)
+            const fc = (f) => { const a = (1 - f) * (1 - f), b = 2 * f * (1 - f), c = f * f; return { x: a * A.x + b * X.x + c * B.x, y: a * A.y + b * X.y + c * B.y }; };
+            const fw = (f) => { const S = at3(lo + (hi - lo) * f); return front(S) ? N.line.width * g * projectPoint(S).scale : 0; };
+            textures.push({ loop: curveBand(fc, fw), color: N.line.color, on: ims[N.toe], sd: N.toe.slice(-1) });   // (on: the outline it lies in, for tools)
           }
         }
       }
@@ -3236,7 +3563,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       if (textures.length) for (const sd of ['L', 'R']) if (!lodOf[sd] && footPx[sd] < Infinity) turn = Math.max(turn, (0.35 * footPx[sd]) / fit);
       const snap = (o) => { const s = {}; for (const k in o) { const e = o[k]; s[k] = { cx: e.center.x, cy: e.center.y, a: e.a, b: e.b, angle: e.angle }; } return s; };
       r.kept = { ok: full, off: job.offKey, ims: snap(ims), rings: snap(ringIms), detail: { ...detailOf }, minimal: { ...minOf }, legDet: { ...legDetOf }, legMin: { ...legMinOf },
-        feet: feet.filter((f) => wants('foot' + f.sd)).map((f) => ({ sd: f.sd, skin: f.skin, textures: f.textures.map((t) => ({ pts: t.pts.map((q) => ({ x: q.x, y: q.y })), widths: t.widths.slice(), color: t.color })), get exempt() { return f.shading ? f.shading.exempt : []; } })),
+        feet: feet.filter((f) => wants('foot' + f.sd)).map((f) => ({ sd: f.sd, skin: f.skin, textures: f.textures.map((t) => ({ loop: t.loop.map((q) => ({ ...q })), color: t.color })), get exempt() { return f.shading ? f.shading.exempt : []; } })),
         shaded: !!(r.shading && light.on && light.dir), view: { c: vc, x: vx / vl, y: vy / vl, z: vz / vl }, turn,
         segs: segRecs.filter(({ S }) => wants(S.name)).map(({ S, loops, shading: sh }) => ({ S, skin: loops, textures: [], get exempt() { return sh ? sh.exempt : []; } })) };
     } else r.kept = null;
@@ -3246,7 +3573,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
     const segRec = ({ S, loops, shading: sh, depth: dp }) => ({ ...SEG_EMPTY, segment: S.name, color: S.color, depth: dp, skin: loops, shading: sh });
     const footRec = (f) => ({ ...SEG_EMPTY, foot: f.sd, depth: f.depth, skin: f.skin, textures: f.textures, shading: f.shading });
     if (!job.only) {
-      const dbg = { nails, J: debug.on ? onScreen(r.joints) : {}, bones: r.bones, lines: debug.on ? boneLines(r.joints, r.bones) : [], rings: debug.on ? (() => { const B = borderNames(); return [...Object.entries(ringIms).filter(([n]) => !B.has(n)).map(([, e]) => e), ...Object.values(ims)]; })() : [],
+      const dbg = { nails, J: debug.on ? onScreen(r.joints) : {}, bones: r.bones, lines: debug.on ? boneLines(r.joints, r.bones) : [], rings: debug.on ? (() => { const B = borderNames(); return [...Object.entries(ringIms).filter(([n]) => !B.has(n)).map(([, e]) => e), ...Object.values(ims).filter((e) => !e.point)]; })() : [],
         borderArcs: debug.on ? (() => { const B = borderNames(); return (r.rings || []).filter((g) => B.has(g.name) && g.u && g.v).flatMap(borderArcs); })() : [], curves, sides, webbing: [...webbing, ...bends], arcs, runs, webs: webLines };
       const fs = feet.filter((f) => !job.skip.has('foot' + f.sd));
       if (fs.length) { skeletons.push({ ...footRec(fs[0]), ...dbg, foot: fs[0].sd, depth: fs[0].depth, skin: fs[0].skin, textures: fs[0].textures, shading: fs[0].shading }); for (const f of fs.slice(1)) skeletons.push(footRec(f)); }
@@ -3258,14 +3585,15 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       const dbg = debug.on ? {
         sides: sides.filter((q) => job.names.has(q[3]) && job.names.has(q[4])).flatMap((q) => mp.line([q[0], q[1]]).map((L) => [L[0], L.at(-1), q[2], q[3], q[4]])),
         webbing: bends.filter((L) => !L.tag || own(L.tag)).flatMap((L) => mp.line(L).map((M) => Object.assign(M, { tag: L.tag }))) } : {};
-      const mapSkin = (loops) => loops.map(mp.loop).filter((L) => L.length > 2);
+      const mapSkin = (loops) => loops.map(mp.loop).filter(okLoop);
       if (K.startsWith('foot')) {
         const f = feet.find((q) => 'foot' + q.sd === K);
         if (f) {
-          const tx = f.textures.map((t) => { const pts = [], widths = []; t.pts.forEach((q, k) => { const p2 = mp.point(q), sc = mp.scale(q); if (p2 && sc) { pts.push(p2); widths.push(t.widths[k] * sc); } }); return { ...t, pts, widths }; }).filter((t) => t.pts.length > 1);
+          const tx = f.textures.map((t) => ({ ...t, loop: mp.loop(t.loop) })).filter((t) => t.loop.length > 2);
           skeletons.push({ ...footRec(f), ...dbg, skin: mapSkin(f.skin), textures: tx, shading: mapSh(f.shading) });
         }
-      } else {
+      } else if (job.only.solid || job.only.curve) skeletons.push({ ...SEG_EMPTY, ...dbg, depth: feet[0].depth, skin: [] });   // (a Debug-only object: its lines alone)
+      else {
         const R = segRecs.find((q) => q.S.name === K);
         if (R) skeletons.push({ ...segRec(R), ...dbg, skin: mapSkin(R.loops), shading: mapSh(R.shading) });
       }
@@ -3392,7 +3720,7 @@ const mixHex = (a, b, t) => {
   const A = parseInt(a.slice(1), 16), B = parseInt(b.slice(1), 16), ch = (s) => Math.round(((A >> s) & 255) * (1 - t) + ((B >> s) & 255) * t);
   return '#' + ((1 << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)).toString(16).slice(1);
 };
-const loopsPath = (loops) => { const P = new Path2D(); for (const L of loops) { P.moveTo(L[0].x, L[0].y); for (const q of L) P.lineTo(q.x, q.y); P.closePath(); } return P; };
+const loopsPath = (loops) => { const P = new Path2D(); for (const L of loops) if (L.length) tracePathArcs(P, L, true); return P; };   // (arcs exact: ctx.ellipse)
 // FADES (2026-12-02; about 15-22 ms a frame in Chrome at first: the skin is a complex path, about 70 overlapping loops, and every
 // fill or CLIP of it costs; a clip the most). Now:
 // - the skin, its texture lines and the fades are drawn on a LAYER over the outline's box (device px), then copied to the frame
@@ -3519,8 +3847,14 @@ export function distanceLoops(P, w, others = []) {
   const area = (L) => { let s = 0; for (let i = 0; i < L.length; i++) { const p = L[i], q = L[(i + 1) % L.length]; s += p.x * q.y - q.x * p.y; } return Math.abs(s); };
   return loops.filter((L) => area(L) > 1).sort((A, B) => area(B) - area(A));   // (twice the area: slivers of none dropped)
 }
-const RUN_SAME = Math.cos(Math.PI / 3), SWEEP_TOL = 0.25;   // (a knee ring's run to the patch is on a side within 60 degrees of its normal angle)
-const BORDER_FADE = 0.012, BORDER_COLOR = '#39ff14', BORDER_BAND = 2.5, BORDER_SIGMA = 0.71;
+const RUN_SAME = Math.cos(Math.PI / 3), FLEX_RAMP = 0.3, FLEX_TURN = (80 * Math.PI) / 180;   // (the knee's curved side: flexBendOf; its ends' turn not cut by the line's length, up to FLEX_TURN)   // (a knee ring's run to the patch is on a side within 60 degrees of its normal angle)
+const BORDER_FADE = 0.012, BORDER_COLOR = '#39ff14', BORDER_BAND = 2.5, BORDER_SIGMA = 0.71, CLIP_VIEWS = 3;
+// THE BORDER BANDS PER PIXEL (2026-12-09, the user): each band's blurred mask (marching squares contour, drawn into the atlas, two
+// blur passes) replaced on the GPU by its closed form per fragment: d the distance to the exact front arc (an ellipse arc; past its
+// ends the distance to them: round ends), the band 2 w wide blurred by sigma across it, Phi((w - d) / sigma) - Phi((-w - d) / sigma),
+// times Phi((d' - d) / (2 sigma)) (d' the distance to the part's other border arc: the cut along their bisector, blurred). Exact for a
+// straight band, within a few percent where the arc bends tightly. `pixel` false: the masks, as before (for comparison)
+export const borderBands = { pixel: true, color: null };   // (color: every band in it, for tools)
 // (a SEGMENT's record (rig.js SEGMENTS) carries no Debug lines, nails or textures of its own)
 const SEG_EMPTY = { nails: [], textures: [], J: {}, bones: [], lines: [], rings: [], curves: [], sides: [], webbing: [], arcs: [], runs: [], webs: [] };
 let fadeMask = null, fadeLayer = null, skinLayer = null;
@@ -3530,8 +3864,8 @@ export function skinParts(sk, k, gpu = false) {
   const S = sk.shading, tone = (c) => (S ? mixHex(shadeOf(c), litOf(c), S.level) : c), base = sk.color || SKIN;   // (a segment may wear its own color)
   const textures = [];
   // (gpu with a REUSED skin (`sk.reuse`): the colors only, in the kept bands' order; plan.js maps their cached triangles)
-  if (gpu && sk.reuse) { for (const t of sk.reuse.K.textures) if (t.pts.length >= 2) textures.push({ color: tone(t.color) }); }
-  else for (const { pts, widths, color } of sk.textures || []) if (pts.length >= 2) textures.push({ loop: bandLoop(pts, widths), color: tone(color) });
+  if (gpu && sk.reuse) { for (const t of sk.reuse.K.textures) if (t.loop.length > 2) textures.push({ color: tone(t.color) }); }
+  else for (const { loop, color } of sk.textures || []) if (loop && loop.length > 2) textures.push({ loop, color: tone(color) });
   // (a fade under FADE_MIN_PX shows nothing but costs its whole pass: skipped, and faded in by opacity up to FADE_FULL_PX so it
   // does not pop)
   const one = (F, th, sg) => {
@@ -3540,15 +3874,22 @@ export function skinParts(sk, k, gpu = false) {
     return { on: u > 0, alpha: u * u * (3 - 2 * u), sigma, dx: F.dir.x * F.sin * t * sg, dy: F.dir.y * F.sin * t * sg };
   };
   const fades = !S || !(k > 0) ? [] : [['dark', 1, shadeOf(base)], ['light', -1, litOf(base)]].map(([key, sg, color]) => {
-    return { ...one(S, S[key], sg), color };
+    return { ...one(S, S[key], sg), color, key };
   }).filter((f) => f.on);
-  // (TEMPORARY: the green BORDER fades, each with its own mask (no skin in it: `mask`))
+  // (the BORDER BANDS, each with its own mask (no skin in it: `mask`) or per pixel. LAST (2026-12-10, the user), over the part's own
+  // dark / light fades: on the GPU a band is the weighted mean of the parts it joins AS RENDERED there, each part's tone with its own
+  // fades (plan.js band recipes), so a fade crossing the border blends into the neighbor's instead of stopping at the ring. (For a
+  // day the bands came FIRST, under the fades, which then ran on over the border's flat mean tone; before that, last with a flat
+  // tone, they erased the fades near every ring.) (The plan keeps one skin's entries in this order: one per group.))
+  const bands = [];
   if (S && k > 0) for (const B of S.borders || []) {
-    const f = { ...one({ dir: { x: 0, y: 0 }, sin: 0 }, B.th, 1), color: B.color || BORDER_COLOR };
+    const f = { ...one({ dir: { x: 0, y: 0 }, sin: 0 }, B.th, 1), color: borderBands.color || B.color || BORDER_COLOR };
     if (!f.on || !(f.alpha > 0)) continue;
+    if (B.band && gpu && borderBands.pixel) { f.band = B.band; bands.push(f); continue; }   // (computed per pixel on the GPU: no mask)
     f.mask = B.mask;
-    if (f.mask.length > 1) fades.push(f);
+    if (f.mask.length > 1) bands.push(f);
   }
+  fades.push(...bands);
   return { color: tone(base), textures, exempt: S && fades.length && !(gpu && sk.reuse) ? S.exempt : [], fades };   // (exempt: read only with fades: built lazily)
 }
 const scratchCanvas = (c, w, h) => { if (!c) c = document.createElement('canvas'); if (c.width < w || c.height < h) { c.width = Math.max(c.width, w); c.height = Math.max(c.height, h); } return c; };
@@ -3566,7 +3907,10 @@ function drawSkin(ctx, sk) {
   if (!fades.length) { paintSkin(ctx); return; }
   // the box, device px (padded by the blur's reach and the shift)
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const L of sk.skin) for (const q of L) { const X = T.a * q.x + T.c * q.y + T.e, Y = T.b * q.x + T.d * q.y + T.f; x0 = Math.min(x0, X); y0 = Math.min(y0, Y); x1 = Math.max(x1, X); y1 = Math.max(y1, Y); }
+  for (const L of sk.skin) {   // (its arcs' bulge included: pathBox)
+    const b = pathBox(L);
+    for (const [qx, qy] of [[b.x0, b.y0], [b.x1, b.y0], [b.x0, b.y1], [b.x1, b.y1]]) { const X = T.a * qx + T.c * qy + T.e, Y = T.b * qx + T.d * qy + T.f; x0 = Math.min(x0, X); y0 = Math.min(y0, Y); x1 = Math.max(x1, X); y1 = Math.max(y1, Y); }
+  }
   const pad = Math.ceil(Math.max(...fades.map((f) => 3 * f.sigma + Math.abs(f.dx) + Math.abs(f.dy))) + 2);
   const bx = Math.floor(Math.max(0, x0 - pad)), by = Math.floor(Math.max(0, y0 - pad));
   const bw = Math.ceil(Math.min(ctx.canvas.width, x1 + pad)) - bx, bh = Math.ceil(Math.min(ctx.canvas.height, y1 + pad)) - by;
@@ -3626,6 +3970,7 @@ const PART_DASH = { foot: '#ffd400', shin: '#00d8ff', knee: '#ff2fd0', thigh: '#
 // The outline of the union of some loops (filled nonzero, all turned alike): the runs of each loop's segments whose middles lie in
 // no other loop (winding number), as polylines. Debug only (all pairs of loops).
 function unionOutline(loops) {
+  loops = loops.map((L) => flattenPath(L, 0.05));   // (arc paths: their points within 0.05 design px; Debug dashes only)
   const wind = (L, x, y) => {
     let w = 0;
     for (let i = 0, n = L.length; i < n; i++) {
@@ -3668,12 +4013,12 @@ function drawOverlay(ctx, F) {
   const st2 = (OV_STEP / fit) ** 2, mx = 40 / fit, vx0 = view.x0 - mx, vx1 = view.x1 + mx, vy0 = view.y0 - mx, vy1 = view.y1 + mx;
   const poly = (pts) => {
     if (!pts || pts.length < 2) return;
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (const q of pts) { if (q.x < x0) x0 = q.x; if (q.x > x1) x1 = q.x; if (q.y < y0) y0 = q.y; if (q.y > y1) y1 = q.y; }
+    const { x0, y0, x1, y1 } = pathBox(pts);
     if (x1 < vx0 || x0 > vx1 || y1 < vy0 || y0 > vy1) return;
     let p = pts[0];
     ctx.moveTo(p.x, p.y); nSub++;
-    for (let i = 1; i < pts.length; i++) { const q = pts[i]; if (i < pts.length - 1 && (q.x - p.x) ** 2 + (q.y - p.y) ** 2 < st2) continue; ctx.lineTo(q.x, q.y); p = q; }
+    // (an ARC point (2026-12-09): its exact arc, ctx.ellipse; never thinned)
+    for (let i = 1; i < pts.length; i++) { const q = pts[i]; if (q.arc) { ctx.ellipse(...canvasArc(q.arc)); p = q; continue; } if (q.bez) { traceBez(ctx, pts[i - 1], q.bez, q); p = q; continue; } if (i < pts.length - 1 && !(pts[i + 1] && (pts[i + 1].arc || pts[i + 1].bez)) && (q.x - p.x) ** 2 + (q.y - p.y) ** 2 < st2) continue; ctx.lineTo(q.x, q.y); p = q; }
   };
   const onView = (e) => { const r = Math.max(e.a, e.b); return !(e.center.x + r < vx0 || e.center.x - r > vx1 || e.center.y + r < vy0 || e.center.y - r > vy1); };
   if (F.skeletons && F.skeletons.length) {   // the figures' skeletons (temporary): red bones, joints as dots, over everything

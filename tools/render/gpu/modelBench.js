@@ -1,7 +1,7 @@
 // In-page timing of the model scene's feet (modelBench.mjs), drawn as the app draws them: the backend's canvas (WebGL2) under a 2D
 // overlay canvas that holds the skin. Views from random directions at distances where the foot is about `px` canvas px long.
 // Per frame: build (buildIllusionFrame), draw (backend + overlay JS), total (until both canvases are rasterized: 1-pixel readbacks).
-export async function benchModel({ debugOn = false, tgtY = 8, overlay = false, crowd = 1, lightOn = true, backend = 'webgl2', W = 1600, H = 900, sizes = [220, 110, 45, 15], views = 24, reps = 3, src = '/src' }) {
+export async function benchModel({ bands = 'pixel', debugOn = false, tgtY = 8, overlay = false, crowd = 1, lightOn = true, backend = 'webgl2', W = 1600, H = 900, sizes = [220, 110, 45, 15], views = 24, reps = 3, src = '/src' }) {
   const cam = await import(src + '/core/camera.js');
   const R = await import(src + '/illusion/illusionRender.js');
   const B = await import(src + '/gpu/backend.js');
@@ -27,6 +27,7 @@ export async function benchModel({ debugOn = false, tgtY = 8, overlay = false, c
   const { light } = await import(src + '/illusion/light.js');
   (await import(src + '/gpu/plan.js')).gpuSkins.on = !overlay;
   light.on = lightOn;
+  if (R.borderBands) R.borderBands.pixel = bands === 'pixel';
   R.buildModelScene({ height: 300, crowd });
   let s = 99; const rnd = () => ((s = (s * 16807) % 2147483647) / 2147483647);
   const dirs = Array.from({ length: views }, () => { const a = rnd() * 2 * Math.PI, el = Math.asin(2 * rnd() - 1) * 0.8; return { x: Math.cos(el) * Math.cos(a), y: Math.sin(el), z: Math.cos(el) * Math.sin(a) }; });
