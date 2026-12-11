@@ -189,6 +189,207 @@ export function bisectRoot(f, lo, hi, iters = 24) {
   return (lo + hi) / 2;
 }
 
+// The REAL ROOTS of the polynomial with coefficients c (highest degree first, degree <= 4), in closed form: quadratic formula,
+// trigonometric / Cardano cubic, Ferrari's quartic (depressed, resolvent cubic). Leading coefficients negligible against the
+// others are dropped (the degree falls). Roots are not deduplicated or sorted.
+export function polyRealRoots(c) {
+  // (ON SCALARS (2026-12-10): the same steps as before (normalized, scaled, the closed forms, the polish), without the arrays and
+  // closures each call made: it was a frame's largest JS self time after the hulls' quartics (hullTwo))
+  const len = c.length;
+  let big = 0;
+  for (let i = 0; i < len; i++) { const v = Math.abs(c[i]); if (v > big) big = v; }
+  if (!(big > 0)) return [];
+  let k = 0;
+  while (k < len - 1 && Math.abs(c[k]) <= 1e-14 * big) k++;
+  const n = len - 1 - k, lead = c[k];
+  if (n <= 0) return [];
+  const a1 = c[k + 1] / lead;
+  if (n === 1) return [-a1];
+  const a2 = c[k + 2] / lead, a3 = n >= 3 ? c[k + 3] / lead : 0, a4 = n >= 4 ? c[k + 4] / lead : 0;
+  const out = [];
+  if (n === 2) { quadRoots(a1, a2, out); return out; }
+  if (c.scaled) { if (n === 3) cubicRoots(a1, a2, a3, out); else quarticRoots(a1, a2, a3, a4, out); return out; }
+  // (SCALED (2026-12-10): roots far apart in size (a quartic in tan t with one root near 8000, the others under 5) made the
+  // depressed quartic's terms 1e15 apart and Ferrari lost every root. Solved for w = x / lam, lam = max |a_k|^(1 / k) (every root
+  // within 2 lam), then each root polished by two Newton steps on the original (kept only where they lower the residual))
+  scaledRoots(n, a1, a2, a3, a4, out);
+  return out;
+}
+// (monic x^n + a1 x^(n-1) + ... (n 3 or 4): scaled by lam, solved, each root polished on the original; pushed to out)
+function scaledRoots(n, a1, a2, a3, a4, out) {
+  let lam = Math.abs(a1);
+  lam = Math.max(lam, Math.abs(a2) ** (1 / 2), Math.abs(a3) ** (1 / 3));
+  if (n === 4) lam = Math.max(lam, Math.abs(a4) ** (1 / 4));
+  if (!(lam > 0 && Number.isFinite(lam))) { if (n === 3) cubicRoots(a1, a2, a3, out); else quarticRoots(a1, a2, a3, a4, out); return; }
+  const at = out.length;
+  if (n === 3) cubicRoots(a1 / lam, a2 / lam ** 2, a3 / lam ** 3, out);
+  else quarticRoots(a1 / lam, a2 / lam ** 2, a3 / lam ** 3, a4 / lam ** 4, out);
+  for (let r = at; r < out.length; r++) {
+    let x = out[r] * lam;
+    for (let it = 0; it < 2; it++) {
+      let f = 1, d = 0;
+      d = d * x + f; f = f * x + a1; d = d * x + f; f = f * x + a2; d = d * x + f; f = f * x + a3;
+      if (n === 4) { d = d * x + f; f = f * x + a4; }
+      if (!(Math.abs(d) > 0)) break;
+      const x2 = x - f / d;
+      let f2 = 1;
+      f2 = f2 * x2 + a1; f2 = f2 * x2 + a2; f2 = f2 * x2 + a3;
+      if (n === 4) f2 = f2 * x2 + a4;
+      if (Math.abs(f2) < Math.abs(f)) x = x2; else break;
+    }
+    out[r] = x;
+  }
+}
+// (the monic closed forms, roots pushed to out (polyRealRoots): x^2 + b x + q)
+function quadRoots(b, q, out) {
+  const D = b * b - 4 * q;
+  if (D < 0) { if (D > -1e-14 * (b * b + Math.abs(q))) out.push(-b / 2); return; }
+  const s = Math.sqrt(D), r1 = -(b + Math.sign(b || 1) * s) / 2;   // (the stable pair: no cancellation)
+  if (r1 !== 0) out.push(r1, q / r1); else out.push(0, -b);
+}
+// (x^3 + b x^2 + cc x + d: trigonometric / Cardano)
+function cubicRoots(b, cc, d, out) {
+  const p = cc - (b * b) / 3, q = (2 * b * b * b) / 27 - (b * cc) / 3 + d, sh = -b / 3;
+  const D = (q * q) / 4 + (p * p * p) / 27;
+  if (D > 0) { const s = Math.sqrt(D), u = Math.cbrt(-q / 2 + s), v = Math.cbrt(-q / 2 - s); out.push(u + v + sh); return; }
+  if (p === 0) { out.push(sh); return; }
+  const m = 2 * Math.sqrt(-p / 3), th = Math.acos(Math.max(-1, Math.min(1, ((3 * q) / (p * m))))) / 3;
+  for (let j = 0; j < 3; j++) out.push(m * Math.cos(th - (2 * Math.PI * j) / 3) + sh);
+}
+// (x^4 + B x^3 + C x^2 + Dd x + E: Ferrari (depressed, the resolvent cubic solved scaled as its own polynomial))
+const RQ = [], RM = [];
+function quarticRoots(B, C, Dd, E, out) {
+  const sh = -B / 4;
+  const p = C - (3 * B * B) / 8, q = Dd - (B * C) / 2 + (B * B * B) / 8, r = E - (B * Dd) / 4 + (B * B * C) / 16 - (3 * B * B * B * B) / 256;
+  if (Math.abs(q) <= 1e-14 * (1 + Math.abs(p) + Math.abs(r))) {   // (biquadratic: y^2 = z)
+    RQ.length = 0;
+    quadAny(p, r, RQ);
+    for (let i = 0; i < RQ.length; i++) { const z = RQ[i]; if (z >= 0) { const y = Math.sqrt(z); out.push(y + sh, -y + sh); } }
+    return;
+  }
+  // (the resolvent cubic's positive root m: y^4 + p y^2 + q y + r = (y^2 + p / 2 + m)^2 - 2 m (y - q / (4 m))^2)
+  RM.length = 0;
+  cubicAny(p, (p * p) / 4 - r, -(q * q) / 8, RM);
+  let m = -Infinity;
+  for (let i = 0; i < RM.length; i++) if (RM[i] > 0 && RM[i] > m) m = RM[i];
+  if (!(m > 0)) return;
+  const s = Math.sqrt(2 * m);
+  for (let sg = 1; sg >= -1; sg -= 2) { RQ.length = 0; quadAny(sg * s, p / 2 + m - (sg * q) / (2 * s), RQ); for (let i = 0; i < RQ.length; i++) out.push(RQ[i] + sh); }
+}
+// (a monic quadratic / cubic as polyRealRoots([1, ...]) takes it: its small leading-term drop included)
+function quadAny(b, q, out) {
+  const big = Math.max(1, Math.abs(b), Math.abs(q));
+  if (1 <= 1e-14 * big) { if (Math.abs(b) <= 1e-14 * big) return; out.push(-q / b); return; }
+  quadRoots(b, q, out);
+}
+function cubicAny(b, cc, d, out) {
+  const big = Math.max(1, Math.abs(b), Math.abs(cc), Math.abs(d));
+  if (1 <= 1e-14 * big) { const r = polyRealRoots([1, b, cc, d]); for (const x of r) out.push(x); return; }
+  scaledRoots(3, b, cc, d, 0, out);
+}
+
+// The unit direction f making the LEAST of f . d_i - s_i the largest (d_i unit vectors; for a sphere seen from an eye, d its
+// direction and s its radius over its distance: the margin `partMargin` takes), as { f, t } (t that least value). The optimum is
+// fixed by one, two or three of them, each case in closed form: one alone, f = d (t = 1 - s); two equal, f in their plane
+// (A cos phi + B sin phi = s1 - s2); three equal, the line M f = s + t 1 met with the unit sphere (a quadratic in t). Found
+// incrementally as the smallest enclosing circle (each one that the current optimum leaves below it enters the basis), with a
+// final check (a violated one moved to the front and the pass run again: exact, no tolerance on the answer).
+// THE HULL OF TWO ELLIPSES IN CLOSED FORM (2026-12-10): its sides { i, j, t, p, q } (as illusionRender.js hullSides: the outline
+// passes from ellipse i to j at outward normal angle t, p on i, q on j), t increasing in [0, 2 pi). The supports
+// h_k(t) = c_k . n + sqrt(n' P_k n) are equal exactly at a common outer tangent; sqrt Q0 - sqrt Q1 = D squared twice is the
+// homogeneous quartic (Q0 + Q1 - D^2)^2 - 4 Q0 Q1 in (cos t, sin t): a quartic in tan t (polyRealRoots), each root t and t + pi,
+// kept where h0 = h1 holds (squaring adds the others), polished by two Newton steps; the sides are where the higher support
+// changes between the roots. Null when the roots do not make sense (an odd number of changes): the caller's own walk then.
+export function hullTwo(E0, E1) {
+  const form = (e) => { const ca = Math.cos(e.angle), sa = Math.sin(e.angle), a2 = e.a * e.a, b2 = e.b * e.b; return [a2 * ca * ca + b2 * sa * sa, (a2 - b2) * ca * sa, a2 * sa * sa + b2 * ca * ca]; };
+  const F0 = form(E0), F1 = form(E1), c0 = E0.center, c1 = E1.center, dx = c1.x - c0.x, dy = c1.y - c0.y;
+  const g = (c, s) => (c0.x - c1.x) * c + (c0.y - c1.y) * s + Math.sqrt(Math.max(0, F0[0] * c * c + 2 * F0[1] * c * s + F0[2] * s * s)) - Math.sqrt(Math.max(0, F1[0] * c * c + 2 * F1[1] * c * s + F1[2] * s * s));
+  // (in u = tan t a quadratic form is [F0, 2 F1, F2] in u^0..u^2)
+  const q0 = [F0[0], 2 * F0[1], F0[2]], q1 = [F1[0], 2 * F1[1], F1[2]];
+  const W = [q0[0] + q1[0] - dx * dx, q0[1] + q1[1] - 2 * dx * dy, q0[2] + q1[2] - dy * dy];
+  // (a POINT image (Q = 0): the quartic is W^2, its roots double: W's own roots instead, a quadratic)
+  const pt = !(E0.a > 0) || !(E1.a > 0);
+  let P;
+  if (pt) P = W;
+  else {
+    P = [0, 0, 0, 0, 0];
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) P[i + j] += W[i] * W[j] - 4 * q0[i] * q1[j];
+  }
+  // (the roots in u = tan t; each t and t + pi kept where h0 = h1 holds (squaring adds the others))
+  const scale = Math.max(E0.a, E0.b, E1.a, E1.b, Math.hypot(dx, dy), 1e-12), tol = 1e-7 * scale, TAU = 2 * Math.PI, R = [];
+  const take = (t) => {
+    for (const k of [0, 1]) {
+      const tk = t + k * Math.PI, c = Math.cos(tk), s = Math.sin(tk);
+      if (Math.abs(g(c, s)) <= tol) R.push(tk < 0 ? tk + TAU : tk >= TAU ? tk - TAU : tk);
+    }
+  };
+  const hi = P.slice().reverse(), big = Math.max(Math.abs(hi[0]), Math.abs(hi[1]), Math.abs(hi[2]), Math.abs(hi[3] || 0), Math.abs(hi[4] || 0));
+  if (Math.abs(hi[0]) <= 1e-12 * big) take(Math.PI / 2);   // (a root at cos t = 0: u at infinity)
+  for (const u of polyRealRoots(hi)) take(Math.atan(u));   // (polyRealRoots scales: a huge root (t near pi / 2) is kept accurate)
+  if (!R.length) return [];
+  R.sort((x, y) => x - y);
+  const U = [];
+  for (const t of R) if (!U.length || t - U[U.length - 1] > 1e-9) U.push(t);
+  if (U.length > 1 && U[0] + TAU - U[U.length - 1] <= 1e-9) U.pop();
+  const mids = U.map((t, k) => { const m = (t + (k + 1 < U.length ? U[k + 1] : U[0] + TAU)) / 2; return g(Math.cos(m), Math.sin(m)) >= 0 ? 0 : 1; });
+  const out = [];
+  for (let k = 0; k < U.length; k++) {
+    const before = mids[(k + U.length - 1) % U.length], after = mids[k];
+    if (before === after) continue;   // (a touch: no side)
+    const t = U[k];
+    out.push({ i: before, j: after, t, p: ellipsePoint(before ? E1 : E0, t), q: ellipsePoint(after ? E1 : E0, t) });
+  }
+  return out.length % 2 ? null : out;
+}
+export function maxMinCap(cons) {
+  if (!cons.length) return null;
+  const dot = (u, v) => u.x * v.x + u.y * v.y + u.z * v.z, EPS = 1e-12;
+  const ok = (S, c) => dot(S.f, c.d) - c.s >= S.t - EPS;
+  const one = (a) => ({ f: a.d, t: 1 - a.s });
+  const two = (a, b) => {   // (both equal: in their plane, e1 = a.d, e2 the rest of b.d)
+    const g = dot(a.d, b.d), e = { x: b.d.x - g * a.d.x, y: b.d.y - g * a.d.y, z: b.d.z - g * a.d.z }, l = Math.hypot(e.x, e.y, e.z);
+    if (!(l > 1e-12)) return [];
+    const P = 1 - g, Q = -l, R = Math.hypot(P, Q), k = (a.s - b.s) / R;   // (cos phi - s_a = cos(phi - gamma) - s_b: P cos phi + Q sin phi = s_a - s_b)
+    if (!(Math.abs(k) <= 1)) return [];
+    const ps = Math.atan2(Q, P), ac = Math.acos(k);
+    return [ps + ac, ps - ac].map((ph) => { const c = Math.cos(ph), s = Math.sin(ph); return { f: { x: c * a.d.x + (s * e.x) / l, y: c * a.d.y + (s * e.y) / l, z: c * a.d.z + (s * e.z) / l }, t: c - a.s }; });
+  };
+  const three = (a, b, c) => {   // (M f = s + t 1: f = x + t y by Cramer, |f| = 1)
+    const m = [a.d, b.d, c.d], det = dot(m[0], { x: m[1].y * m[2].z - m[1].z * m[2].y, y: m[1].z * m[2].x - m[1].x * m[2].z, z: m[1].x * m[2].y - m[1].y * m[2].x });
+    if (!(Math.abs(det) > 1e-12)) return [];
+    const solve = (r) => {   // (Cramer: columns of M^T replaced)
+      const col = (u, v, w) => ({ x: u, y: v, z: w });
+      const X = col(r[0], m[0].y, m[0].z), Y = col(r[1], m[1].y, m[1].z), Z = col(r[2], m[2].y, m[2].z);
+      const d3 = (p, q, w) => p.x * (q.y * w.z - q.z * w.y) - p.y * (q.x * w.z - q.z * w.x) + p.z * (q.x * w.y - q.y * w.x);
+      const dx = d3(X, Y, Z), dy = d3(col(m[0].x, r[0], m[0].z), col(m[1].x, r[1], m[1].z), col(m[2].x, r[2], m[2].z)), dz = d3(col(m[0].x, m[0].y, r[0]), col(m[1].x, m[1].y, r[1]), col(m[2].x, m[2].y, r[2]));
+      return { x: dx / det, y: dy / det, z: dz / det };
+    };
+    const x = solve([a.s, b.s, c.s]), y = solve([1, 1, 1]);
+    return polyRealRoots([dot(y, y), 2 * dot(x, y), dot(x, x) - 1]).map((t) => ({ f: { x: x.x + t * y.x, y: x.y + t * y.y, z: x.z + t * y.z }, t }));
+  };
+  const bestOf = (cands, set) => { let B = null; for (const S of cands) if ((!B || S.t > B.t) && set.every((c) => ok(S, c))) B = S; return B; };
+  const best2 = (a, b) => bestOf([one(a), one(b), ...two(a, b)], [a, b]);
+  const best3 = (a, b, c) => bestOf([one(a), one(b), one(c), ...two(a, b), ...two(a, c), ...two(b, c), ...three(a, b, c)], [a, b, c]);
+  const L = [...cons];
+  let S = null;
+  for (let pass = 0; pass < 8; pass++) {
+    S = one(L[0]);
+    for (let i = 1; i < L.length; i++) {
+      if (ok(S, L[i])) continue;
+      S = one(L[i]);
+      for (let j = 0; j < i; j++) {
+        if (ok(S, L[j])) continue;
+        S = best2(L[i], L[j]) || S;
+        for (let k = 0; k < j; k++) if (!ok(S, L[k])) S = best3(L[i], L[j], L[k]) || S;
+      }
+    }
+    const bad = L.findIndex((c) => !ok(S, c));
+    if (bad < 0) break;
+    L.unshift(...L.splice(bad, 1));
+  }
+  return S;
+}
+
 export function circleRimPoint(center, radius, angle) {
   return { x: center.x + radius * Math.cos(angle), y: center.y + radius * Math.sin(angle) };
 }
@@ -706,36 +907,46 @@ function edgeCircleHits(p, q, a, center, radius) {
   }
   return circleRoots(a, center, radius).filter(u => u > 0 && u < 1);
 }
-// Fractions u in [0, 1] along arc b where G(X) = (X - c)^T A (X - c) - k is zero (A symmetric 2 x 2 as [a00, a01, a11]).
-// Along the arc X - c = d + U cos t + V sin t, so G is the trigonometric quartic K0 + K1 cos 2t + K2 sin 2t + K3 cos t + K4 sin t,
-// whose second derivative is at most M = 4 |(K1, K2)| + |(K3, K4)|: on an interval of half-width h around m, G stays within
-// M h^2 / 2 of its tangent at m, so if |G(m)| - |G'(m)| h - M h^2 / 2 > 0 it has no root there and is dropped; the others are
-// halved, and a sign change is bisected to machine precision. (A first-order bound alone let the halves pile up around a
-// double root: two ring arcs meet tangentially at the touch points, millions of evaluations per pair.) A touch, which is no
-// crossing, ends at the depth limit.
+// Fractions u in [0, 1] along arc b where G(X) = (X - c)^T A (X - c) - k CHANGES SIGN (A symmetric 2 x 2 as [a00, a01, a11]; a touch
+// is no crossing). Along the arc X - c = d + U cos t + V sin t, so G is the trigonometric quartic
+// K0 + K1 cos 2s + K2 sin 2s + K3 cos s + K4 sin s, s = t - (the arc's middle) (IN CLOSED FORM, 2026-12-10; it was a subdividing
+// search with a second-derivative bound, ~40 evaluations deep at a touch). G' has the same form; in z = tan(s / 2) each is a
+// polynomial quartic (polyRealRoots; s = +-pi, z's infinity, is at most the arc's ends). G' 's roots cut the arc into pieces where
+// G is monotone: at most one root each, where the ends' signs differ, found by Newton kept inside the bracket.
+const trigQuartic = (K0, K1, K2, K3, K4) => [K0 + K1 - K3, 2 * K4 - 4 * K2, 2 * K0 - 6 * K1, 4 * K2 + 2 * K4, K0 + K1 + K3];
 function conicRoots(b, c, A, k) {
   const q = (p, r) => A[0] * p.x * r.x + A[1] * (p.x * r.y + p.y * r.x) + A[2] * p.y * r.y;
   const d = { x: b.c.x - c.x, y: b.c.y - c.y }, uu = q(b.U, b.U), vv = q(b.V, b.V);
-  const K0 = q(d, d) + (uu + vv) / 2 - k, K1 = (uu - vv) / 2, K2 = q(b.U, b.V), K3 = 2 * q(d, b.U), K4 = 2 * q(d, b.V);
-  const span = b.t1 - b.t0, M = (4 * Math.hypot(K1, K2) + Math.hypot(K3, K4)) * span * span;
-  const at = (u) => b.t0 + u * span;
-  const f = (u) => { const t = at(u); return K0 + K1 * Math.cos(2 * t) + K2 * Math.sin(2 * t) + K3 * Math.cos(t) + K4 * Math.sin(t); };
-  const df = (u) => { const t = at(u); return (-2 * K1 * Math.sin(2 * t) + 2 * K2 * Math.cos(2 * t) - K3 * Math.sin(t) + K4 * Math.cos(t)) * span; };
+  const k0 = q(d, d) + (uu + vv) / 2 - k, k1 = (uu - vv) / 2, k2 = q(b.U, b.V), k3 = 2 * q(d, b.U), k4 = 2 * q(d, b.V);
+  if (Math.abs(k0) > Math.hypot(k1, k2) + Math.hypot(k3, k4)) return [];   // (G keeps K0's sign on the whole ellipse)
+  const span = b.t1 - b.t0, h = span / 2, tm = b.t0 + h;
+  // (turned to s = t - tm: (K1, K2) by 2 tm, (K3, K4) by tm)
+  const c1 = Math.cos(tm), s1 = Math.sin(tm), c2 = Math.cos(2 * tm), s2 = Math.sin(2 * tm);
+  const K0 = k0, K1 = k1 * c2 + k2 * s2, K2 = -k1 * s2 + k2 * c2, K3 = k3 * c1 + k4 * s1, K4 = -k3 * s1 + k4 * c1;
+  const f = (s) => K0 + K1 * Math.cos(2 * s) + K2 * Math.sin(2 * s) + K3 * Math.cos(s) + K4 * Math.sin(s);
+  const df = (s) => -2 * K1 * Math.sin(2 * s) + 2 * K2 * Math.cos(2 * s) - K3 * Math.sin(s) + K4 * Math.cos(s);
+  const ha = Math.abs(h), cuts = [-ha];   // (a negative span (t1 < t0): the same stretch, u counted from the other end)
+  for (const z of polyRealRoots(trigQuartic(0, 2 * K2, -2 * K1, K4, -K3))) { const s = 2 * Math.atan(z); if (s > -ha && s < ha) cuts.push(s); }
+  cuts.push(ha);
+  cuts.sort((x, y) => x - y);
   const out = [];
-  const search = (u0, f0, u1, f1, depth) => {
-    if ((f0 < 0) !== (f1 < 0)) {
-      let lo = u0, hi = u1, flo = f0;
-      for (let it = 0; it < 60 && hi - lo > 1e-15; it++) { const m = (lo + hi) / 2, fm = f(m); if ((fm < 0) === (flo < 0)) { lo = m; flo = fm; } else hi = m; }
-      out.push((lo + hi) / 2);
-      return;
+  let s0 = cuts[0], f0 = f(s0);
+  for (let i = 1; i < cuts.length; i++) {
+    const s1e = cuts[i], f1 = f(s1e);
+    if (s1e > s0 && (f0 < 0) !== (f1 < 0)) {
+      let lo = s0, hi = s1e, flo = f0, x = (lo + hi) / 2;
+      for (let it = 0; it < 60 && hi - lo > 1e-15 * (1 + Math.abs(span)); it++) {
+        const fx = f(x);
+        if (fx === 0) { lo = hi = x; break; }
+        if ((fx < 0) === (flo < 0)) { lo = x; flo = fx; } else hi = x;
+        const dx = df(x), xn = dx ? x - fx / dx : NaN;
+        if (xn > lo && xn < hi) { if (Math.abs(xn - x) <= 1e-15 * (1 + Math.abs(x))) { lo = hi = xn; break; } x = xn; } else x = (lo + hi) / 2;
+      }
+      const r = (lo + hi) / 2;
+      out.push(span ? (r + h) / span : 0);
     }
-    if (depth > 40) return;
-    const um = (u0 + u1) / 2, fm = f(um), h = (u1 - u0) / 2;
-    if (Math.abs(fm) - Math.abs(df(um)) * h - M * h * h / 2 > 0) return;
-    search(u0, f0, um, fm, depth + 1);
-    search(um, fm, u1, f1, depth + 1);
-  };
-  search(0, f(0), 1, f(1), 0);
+    s0 = s1e; f0 = f1;
+  }
   return out;
 }
 // Fractions u along arc a where it is at distance r from the point o.

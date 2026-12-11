@@ -33,6 +33,8 @@ const FADE_TILE_SIGMA = 2;   // (3 until 2026-12-06: the tiles 44% of the texels
 // (A, C, B) carrying their unit-circle coordinates, exactly as tessellate.js does for the shapes' arcs: c + U u + V v is affine in
 // (u, v), so u^2 + v^2 <= 1 per fragment is the exact ellipse (2026-12-09: the skins' arcs were sampled into polygons before)
 const CURVE_SWEEP = Math.PI / 4;
+// (ONE MASK RASTER PER PART on / off (for comparisons): see `pairs` below)
+export const fadeShare = { on: true };
 export function loopTris(loops) {
   let n = 0;
   for (const L of loops) {
@@ -198,10 +200,11 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
   };
   const NO_ARC = [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, -1];   // (t1 < t0: none)
   const pushBand = (b, z, rgb, a, B, id) => {
-    bSink.reserve(6);
-    const c = bSink.f, P = [b[0], b[1], b[2], b[1], b[0], b[3], b[0], b[3], b[2], b[1], b[2], b[3]], o2 = B.other || NO_ARC;
+    const P = [b[0], b[1], b[2], b[1], b[0], b[3], b[0], b[3], b[2], b[1], b[2], b[3]], nv = 6;
+    bSink.reserve(nv);
+    const c = bSink.f, o2 = B.other || NO_ARC;
     let q = bSink.n * BAND_STRIDE;
-    for (let i = 0; i < 12; i += 2) {
+    for (let i = 0; i < P.length; i += 2) {
       c[q] = P[i]; c[q + 1] = P[i + 1]; c[q + 2] = z; c[q + 3] = rgb[0]; c[q + 4] = rgb[1]; c[q + 5] = rgb[2]; c[q + 6] = a;
       for (const [o, h] of [[7, B.H], [18, o2]]) {   // (per arc, 11 floats: H0 and t0, H1 and t1, H2)
         c[q + o] = h[0]; c[q + o + 1] = h[1]; c[q + o + 2] = h[2]; c[q + o + 3] = h[9];
@@ -211,7 +214,7 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
       c[q + 29] = B.w; c[q + 30] = B.sigma; c[q + 31] = id;
       q += BAND_STRIDE;
     }
-    bSink.n += 6;
+    bSink.n += nv;
   };
   const pushFade = (b, z, rgb, a, m) => {
     fSink.reserve(6);
@@ -334,6 +337,7 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
     // groups of disjoint boxes (fills and crescents apart), first fit on a grid
     const view = F.view, gx = Math.max(1, Math.ceil((view.x1 - view.x0) / CELL)), gy = Math.max(1, Math.ceil((view.y1 - view.y0) / CELL));
     const fillOcc = [], cresOcc = [], fillGroups = [], cresGroups = [], shadowList = [], fadeOcc = [], fadeGroups = [], fadeList = [];
+    let lastFade = -1, lastFadeG = -1;
     // a TRANSLUCENT entry (p.alpha < 1) blends over what is drawn before it, so it goes into a group after every group holding an
     // overlapping cell (everything behind it in the draw order that it overlaps is then drawn first; anything nearer that lands in
     // an earlier group wins by depth). Opaque entries: plain first fit (depth orders them).
@@ -377,7 +381,13 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
         // (GROUPED BY THE SKIN'S BOX, not the cover's (2026-12-09): a group shares one stencil, the union of its fades' skins, so a
         // border fade (its cover shrunk to its band) grouped with a neighboring part's fade painted the band onto that part's skin
         // up to its cover box: a shade with straight screen edges on the next part)
-        fadeList.push(k); place(fadeOcc, fadeGroups, E.skinBox, k, true); continue;
+        // (ONE GROUP PER SKIN (2026-12-10): a skin's fades and bands (consecutive entries, one T) join the group of its first: its
+        // winding drawn once, not once per fade (their boxes overlap, so each had a group of its own: close up the re-windings and
+        // their clears were 1.1 ms of GPU))
+        if (lastFade >= 0 && entries[lastFade].T === E.T) { fadeGroups[lastFadeG].push(k); fadeList.push(k); lastFade = k; continue; }
+        fadeList.push(k); place(fadeOcc, fadeGroups, E.skinBox, k, true);
+        lastFade = k; lastFadeG = fadeGroups.findIndex((L) => L[L.length - 1] === k);
+        continue;
       }
       if (!E.T) E.T = triOf(E.p);
       E.box = boxOf(E.T, E.p.M);
@@ -446,16 +456,30 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
       const E = entries[k], mx = E.band && E.f.band.mix;
       if (mx) for (const nm of mx.keys()) { const o = reach.get(nm), b = E.f.band.box; reach.set(nm, o ? unionBox(o, b) : b); }
     }
+    const region = (E, pad) => {   // (a fade's tile region, design px: its box (and the bands it feeds) padded, cut to the view padded)
+      const b0 = E.noSkin ? E.box : E.T.box, rb = !E.noSkin && E.nm && reach.get(E.nm), b = rb ? unionBox(b0, rb) : b0;
+      return { x0: Math.max(b[0] - pad, view.x0 - pad), y0: Math.max(b[1] - pad, view.y0 - pad), x1: Math.min(b[2] + pad, view.x1 + pad), y1: Math.min(b[3] + pad, view.y1 + pad), ax: b0[0] - pad, ay: b0[1] - pad };
+    };
+    const padOf = (f) => (3 * f.sigma + Math.abs(f.dx) + Math.abs(f.dy) + 2) / fit;   // (design px: blur and offset)
+    // (ONE MASK RASTER PER PART (2026-12-10): a part's dark and light fades blur the SAME mask (its skin and exempt hulls) by
+    // different sigmas, each at its own scale. Only the sharper one's tile is rasterized, over the region both need (the wider pad;
+    // its blur only over its own region, `own`); the wider one's tile (`src`, coarser) is made from that raster in its first blur
+    // pass, each coarse texel its footprint's mean (the backends' DERIVE pass), then blurred as before)
+    const pairs = new Map();
     for (const k of fadeList) {
       const E = entries[k];
       if (E.band) continue;   // (no tile: computed per pixel)
-      for (const f of [E.f]) {
-        const pad = (3 * f.sigma + Math.abs(f.dx) + Math.abs(f.dy) + 2) / fit;   // (design px)
-        const b0 = E.noSkin ? E.box : E.T.box, rb = !E.noSkin && E.nm && reach.get(E.nm), b = rb ? unionBox(b0, rb) : b0, x0 = Math.max(b[0] - pad, view.x0 - pad), y0 = Math.max(b[1] - pad, view.y0 - pad);
-        const x1 = Math.min(b[2] + pad, view.x1 + pad), y1 = Math.min(b[3] + pad, view.y1 + pad);
-        tiles.push({ E, f, k, x0, y0, x1, y1, ax: b0[0] - pad, ay: b0[1] - pad, sc: Math.min(1, FADE_TILE_SIGMA / Math.max(f.sigma, 1e-6)) });
-      }
+      const f = E.f, t = { E, f, k, pad: padOf(f), sc: Math.min(1, FADE_TILE_SIGMA / Math.max(f.sigma, 1e-6)) };
+      tiles.push(t);
+      if (!E.noSkin) { const key = E.T, o = pairs.get(key); if (o && o.length === 1 && o[0].E.X === E.X) o.push(t); else if (!o) pairs.set(key, [t]); }
     }
+    for (const L of pairs.values()) {
+      if (L.length !== 2 || !fadeShare.on) continue;
+      const [p, d] = L[0].f.sigma <= L[1].f.sigma ? L : [L[1], L[0]], pad = Math.max(p.pad, d.pad);
+      if (p.pad < pad) p.own = region(p.E, p.pad);
+      p.pad = d.pad = pad; d.src = p;
+    }
+    for (const t of tiles) Object.assign(t, region(t.E, t.pad));
     for (let shrink = 1; tiles.length; shrink *= 0.75) {   // (shelf packing, 2 texels apart)
       let x = 0, y = 0, row = 0, ok = true;
       for (const t of tiles) {
@@ -470,29 +494,49 @@ export function createFramePlanner({ skins: drawSkins = false } = {}) {   // (sk
         if (x + tw > ATLAS) { x = 0; y += row + 2; row = 0; }
         if (tw > ATLAS || y + th > ATLAS) { ok = false; break; }
         t.S = S; t.tx = x; t.ty = y; t.tw = tw; t.th = th; t.sigmaT = t.f.sigma * t.sc * shrink;
+        // (the blurred part of a shared raster's tile: its own region's texels, inside the tile)
+        if (t.own) {
+          const lx0 = Math.max(0, Math.floor(1 + S * (t.own.x0 - t.X0))), ly0 = Math.max(0, Math.floor(1 + S * (t.own.y0 - t.Y0)));
+          const lx1 = Math.min(tw, Math.ceil(1 + S * (t.own.x1 - t.X0))), ly1 = Math.min(th, Math.ceil(1 + S * (t.own.y1 - t.Y0)));
+          t.blur = [x + lx0, y + ly0, Math.max(0, lx1 - lx0), Math.max(0, ly1 - ly0)];
+        } else t.blur = [x, y, tw, th];
         x += tw + 2; row = Math.max(row, th);
       }
       if (ok) break;
     }
     const masks = tiles.map((t) => {
-      const M = { tile: [t.tx, t.ty, t.tw, t.th], xf: [t.S, t.tx + 1 - t.S * t.X0, t.ty + 1 - t.S * t.Y0], sigma: t.sigmaT };
-      M.skin = range(sSink, () => { if (!t.E.noSkin) pushTris(t.E.T.tris, null); });
-      M.exempt = range(sSink, () => { if (t.E.X) pushTris(t.E.X.tris, null); });
+      const M = { tile: [t.tx, t.ty, t.tw, t.th], blur: t.blur, xf: [t.S, t.tx + 1 - t.S * t.X0, t.ty + 1 - t.S * t.Y0], sigma: t.sigmaT, from: null };
+      M.skin = range(sSink, () => { if (!t.E.noSkin && !t.src) pushTris(t.E.T.tris, null); });
+      M.exempt = range(sSink, () => { if (t.E.X && !t.src) pushTris(t.E.X.tris, null); });
+      t.M = M;
       const f = t.f, ddx = f.dx / fit, ddy = f.dy / fit;   // (the sample point: the fragment moved back by the offset)
       f.map = [t.S, M.xf[1] - t.S * ddx, M.xf[2] - t.S * ddy];
       f.map0 = [t.S, M.xf[1], M.xf[2]];   // (the fragment itself: the part's PRESENCE there, for the bands' mixes)
-      f.rect = [t.tx + 1, t.ty + 1, t.tx + t.tw - 1, t.ty + t.th - 1];   // (its texels, inside the 2 between tiles)
+      const B = t.blur;   // (its blurred texels, inside the 2 between tiles)
+      f.rect = [Math.max(t.tx + 1, B[0]), Math.max(t.ty + 1, B[1]), Math.min(t.tx + t.tw - 1, B[0] + B[2]), Math.min(t.ty + t.th - 1, B[1] + B[3])];
       if (f === t.E.f) t.E.map = f.map;
       return M;
     });
+    // (a derived tile's map to its source's texels (top-down texel coordinates): source = R coarse + (ox, oy), R = S_src / S)
+    for (const t of tiles) if (t.src) { const P = t.src.M, R = P.xf[0] / t.M.xf[0]; t.M.from = [R, P.xf[1] - R * t.M.xf[1], P.xf[2] - R * t.M.xf[2]]; }
     const fades = fadeGroups.map((list) => {
-      const G = {};
-      G.tris = range(sSink, () => { for (const k of list) pushTris(entries[k].T.tris, null); });
-      G.boxes = range(fSink, () => { for (const k of list) { const E = entries[k]; if (E.map && !E.band) pushFade(E.box, zOf(k), rgbOf(E.f.color), E.f.alpha, E.map); } });
-      G.bands = range(bSink, () => { for (const k of list) { const E = entries[k]; if (E.band) pushBand(E.box, zOf(k), rgbOf(E.f.color), E.f.alpha, E.f.band, recipe(E.f.band.mix)); } });
+      const G = {}, skins = [...new Set(list.map((k) => entries[k].T))];
+      G.tris = range(sSink, () => { for (const T of skins) pushTris(T.tris, null); });
+      // (the covers in entry order (a skin's fades blend in turn, its bands last), runs of one kind: [band?, range]; they keep the
+      // stencil (a skin's covers overlap), cleared after)
+      G.runs = [];
+      for (const k of list) {
+        const E = entries[k], band = !!E.band;
+        if (!band && !E.map) continue;
+        const sink = band ? bSink : fSink, a = sink.n;
+        if (band) pushBand(E.box, zOf(k), rgbOf(E.f.color), E.f.alpha, E.f.band, recipe(E.f.band.mix));
+        else pushFade(E.box, zOf(k), rgbOf(E.f.color), E.f.alpha, E.map);
+        const last = G.runs[G.runs.length - 1];
+        if (last && last[0] === band && last[1][1] === a) last[1][1] = sink.n; else G.runs.push([band, [a, sink.n]]);
+      }
       // (then the skins' winding cleared over their whole boxes, stencil only: a fade's cover reaches only where it shows (a border
-      // fade's box, and the shader skips fragments where the fade is nil), which leaves the winding set elsewhere)
-      G.clear = range(cSink, () => { for (const k of list) pushBox(entries[k].skinBox, 0, BLACK); });
+      // fade's box), which leaves the winding set elsewhere)
+      G.clear = range(cSink, () => { for (const T of skins) pushBox(entries[list.find((k) => entries[k].T === T)].skinBox, 0, BLACK); });
       return G;
     });
     // GROUND UNDERLAY: a band UNDER_PX canvas px wide along each ground piece's inner sides (not its contour, ci 4) in its color, at

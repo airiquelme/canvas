@@ -194,6 +194,28 @@ void main() {
   }
   color = vec4(s / w, 0.0, 0.0, 1.0);
 }`;
+// DERIVE (plan.js: ONE MASK RASTER PER PART): a derived tile's first blur pass, along x, reading its source's raw mask in the same
+// texture: each coarse texel the mean of its footprint there (R source texels wide: n x n bilinear samples, n = ceil(R / 2) up to 4),
+// then the Gaussian along x as BLUR. from: (R, ox, oy, n): source GL px = R coarse GL px + (ox, oy)
+const DERIVE_FS = `#version 300 es
+precision highp float;
+uniform sampler2D src; uniform float sigma; uniform vec4 from; uniform float atlas;
+out vec4 color;
+void main() {
+  vec2 p = gl_FragCoord.xy;
+  int r = int(ceil(3.0 * sigma)), n = int(from.w);
+  float R = from.x, s = 0.0, w = 0.0, k = -0.5 / max(sigma * sigma, 1e-4), fn = float(n);
+  for (int i = -12; i <= 12; i++) {
+    if (i < -r || i > r) continue;
+    vec2 c = (p + vec2(float(i), 0.0)) * R + from.yz;
+    float a = 0.0;
+    for (int u = 0; u < 4; u++) { if (u >= n) break; for (int v = 0; v < 4; v++) { if (v >= n) break;
+      a += texture(src, (c + R * ((vec2(float(u), float(v)) + 0.5) / fn - 0.5)) / atlas).r; } }
+    float g = exp(k * float(i * i));
+    s += g * a / (fn * fn); w += g;
+  }
+  color = vec4(s / w, 0.0, 0.0, 1.0);
+}`;
 const FADE_VS = `#version 300 es
 in vec3 pz; in vec4 rgba; in vec3 map;
 uniform vec4 xf; uniform vec2 size;
@@ -206,12 +228,12 @@ void main() {
 const FADE_FS = `#version 300 es
 precision highp float;
 in vec4 v_rgba; flat in vec3 v_map; out vec4 color;
-uniform vec4 xf; uniform vec2 size; uniform sampler2D mask; uniform float atlas;
+uniform vec4 xf; uniform vec2 size; uniform sampler2D mask; uniform float atlas; uniform float top;
 void main() {
   vec2 fc = vec2(gl_FragCoord.x, size.y - gl_FragCoord.y);
   vec2 dp = (fc - xf.yz) / xf.x;                 // design px
   vec2 t = v_map.x * dp + v_map.yz;              // its tile's texels (y down), the offset folded in
-  float a = v_rgba.a * (1.0 - texture(mask, vec2(t.x / atlas, 1.0 - t.y / atlas)).r);
+  float a = v_rgba.a * (1.0 - texture(mask, vec2(t.x / atlas, (top - t.y) / atlas)).r);
   if (a < 0.001) discard;                         // (nothing to blend: most of a skin; its winding is cleared after, plan.js G.clear)
   color = vec4(v_rgba.rgb, a);
 }`;
@@ -258,13 +280,13 @@ vec2 arcNear(vec2 q, vec4 P0, vec4 P1, vec3 P2) { return arcNearT(q, P0, P1, P2)
 const BAND_FS = `#version 300 es
 precision highp float;
 in vec4 v_rgba; flat in vec4 v_A0; flat in vec4 v_A1; flat in vec3 v_A2; flat in vec4 v_B0; flat in vec4 v_B1; flat in vec3 v_B2; flat in vec2 v_ws; flat in float v_bid; out vec4 color;
-uniform vec4 xf; uniform vec2 size; uniform sampler2D mask; uniform highp sampler2D rec; uniform float atlas;
+uniform vec4 xf; uniform vec2 size; uniform sampler2D mask; uniform highp sampler2D rec; uniform float atlas; uniform float top;
 ${BAND_GLSL}
 // (a part's fade over c at design px dp, as FADE_FS: C its color and alpha, M its map, R its tile's texel rect)
 vec3 fadeOver(vec3 c, vec4 C, vec4 M, vec4 R, vec2 dp) {
   if (C.a <= 0.0) return c;
   vec2 t = clamp(M.x * dp + M.yz, R.xy, R.zw);
-  return mix(c, C.rgb, C.a * (1.0 - texture(mask, vec2(t.x / atlas, 1.0 - t.y / atlas)).r));
+  return mix(c, C.rgb, C.a * (1.0 - texture(mask, vec2(t.x / atlas, (top - t.y) / atlas)).r));
 }
 // (the band's color: the weighted mean of its parts AS RENDERED here (plan.js RECIPE_W), else its flat color)
 vec3 bandColor(vec2 dp, float sd, float sw) {
@@ -288,7 +310,7 @@ vec3 bandColor(vec2 dp, float sd, float sw) {
     if (wh > 0.5 && wh < 2.5) {
       vec4 R = texelFetch(rec, ivec2(wh > 1.5 ? b + 6 : b + 3, row), 0);
       vec2 t = clamp(P.x * dp + P.yz, R.xy, R.zw);
-      m = texture(mask, vec2(t.x / atlas, 1.0 - t.y / atlas)).r;
+      m = texture(mask, vec2(t.x / atlas, (top - t.y) / atlas)).r;
     }
     if (wh > 0.5) m *= Phi(sign(P.w) * sd / sw);
     float k = T.w * (m + 1e-3);
@@ -308,7 +330,10 @@ void main() {
     v *= Phi(x / sg);
   }
   float a = v_rgba.a * v;
-  if (a < 0.001) discard;
+  // (nothing to blend: alpha 0, NOT discard (2026-12-10, measured): a shader that may discard keeps the GPU from testing the stencil
+  // before it runs, so every pixel of the band's box ran this shader, off the skin too: 1.6 -> 0.54 ms close up. Blending alpha 0
+  // leaves the pixel as it was)
+  if (a < 0.001) { color = vec4(0.0); return; }
   // (the signed distance across the arc: along its left normal at the nearest point (continuous past its ends))
   vec3 av = vec3(1.0, cos(nA.z), sin(nA.z)), adv = vec3(0.0, -av.z, av.y);
   vec2 aN = vec2(dot(v_A0.xyz, av), dot(v_A1.xyz, av)), adN = vec2(dot(v_A0.xyz, adv), dot(v_A1.xyz, adv));
@@ -334,13 +359,14 @@ function program(gl, vs, fs) {
   return { p, u, attr: (name) => gl.getAttribLocation(p, name) };
 }
 
+export const gpuTiming = { on: false, sums: {}, frames: 0 };   // (per-pass GPU ms summed over `frames` (tools); see render)
 export function createWebGL2(canvas, { preserveDrawingBuffer = false } = {}) {
   // alpha: the MSAA resolve (blit) needs the canvas buffer in the same format as the target (RGBA8); every pixel written is opaque
   const gl = canvas.getContext('webgl2', { antialias: false, alpha: true, premultipliedAlpha: true, depth: false, stencil: false, preserveDrawingBuffer, powerPreference: 'high-performance' });
   if (!gl) return null;
   const samples = Math.min(8, gl.getParameter(gl.MAX_SAMPLES));
   const stencilP = program(gl, STENCIL_VS, STENCIL_FS), coverP = program(gl, COVER_VS, COVER_FS), skyP = program(gl, SKY_VS, SKY_FS);
-  const quadP = program(gl, SKY_VS, QUAD_FS), blurP = program(gl, SKY_VS, BLUR_FS), fadeP = program(gl, FADE_VS, FADE_FS), bandP = program(gl, BAND_VS, BAND_FS);
+  const quadP = program(gl, SKY_VS, QUAD_FS), blurP = program(gl, SKY_VS, BLUR_FS), deriveP = program(gl, SKY_VS, DERIVE_FS), fadeP = program(gl, FADE_VS, FADE_FS), bandP = program(gl, BAND_VS, BAND_FS);
   // the fades' atlas: A (the masks, then blurred) with a stencil, B (the blur's middle step); made at the first fade
   let atlasA = null, atlasB = null, atlasFbA = null, atlasFbB = null, atlasFbM = null;
   const atlasTex = () => {
@@ -366,17 +392,26 @@ export function createWebGL2(canvas, { preserveDrawingBuffer = false } = {}) {
     // px a texel; rasterized one sample a texel its edges stepped a whole texel as they slid across the grid, and the blur turned
     // the steps into ripples running along the edges. Now drawn MULTISAMPLED (curves by alpha-to-coverage, as the main pass), then
     // resolved into A: coverage in MASK_SAMPLES steps. A stencil-only buffer: the masks need no depth)
-    const ms = Math.min(MASK_SAMPLES, gl.getParameter(gl.MAX_SAMPLES));
-    const mc = gl.createRenderbuffer();
-    gl.bindRenderbuffer(gl.RENDERBUFFER, mc);
-    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, ms, gl.R8, ATLAS, ATLAS);
-    const mst = gl.createRenderbuffer();
-    gl.bindRenderbuffer(gl.RENDERBUFFER, mst);
-    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, ms, gl.STENCIL_INDEX8, ATLAS, ATLAS);
+    atlasMs = Math.min(MASK_SAMPLES, gl.getParameter(gl.MAX_SAMPLES));
+    atlasMc = gl.createRenderbuffer(); atlasMst = gl.createRenderbuffer();
     atlasFbM = gl.createFramebuffer();
+  };
+  // (THE MULTISAMPLED MASK BUFFER ONLY AS TALL AS THE TILES (2026-12-10, measured): ANGLE's D3D11 resolve takes the WHOLE buffer
+  // whatever the blit's rectangle, so a 2048 x 2048 4x buffer cost ~2 ms a frame to resolve and slowed the blur after it, the
+  // tiles using a quarter of it. Now it holds the atlas' top `atlasMh` rows (256-row steps): grown at once when the tiles need
+  // more, shrunk when they used under half of it for 30 frames. Same pixels)
+  let atlasMs = 4, atlasMc = null, atlasMst = null, atlasMh = 0, atlasLow = 0;
+  const sizeMasks = (rows) => {
+    const want = Math.min(ATLAS, Math.ceil(rows / 256) * 256);
+    if (want <= atlasMh) { atlasLow = want <= atlasMh / 2 ? atlasLow + 1 : 0; if (atlasLow < 30) return; }
+    atlasMh = want; atlasLow = 0;
+    gl.bindRenderbuffer(gl.RENDERBUFFER, atlasMc);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, atlasMs, gl.R8, ATLAS, atlasMh);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, atlasMst);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, atlasMs, gl.STENCIL_INDEX8, ATLAS, atlasMh);
     gl.bindFramebuffer(gl.FRAMEBUFFER, atlasFbM);
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, mc);
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.STENCIL_ATTACHMENT, gl.RENDERBUFFER, mst);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, atlasMc);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.STENCIL_ATTACHMENT, gl.RENDERBUFFER, atlasMst);
   };
   // buffers and vertex arrays
   const sBuf = gl.createBuffer(), cBuf = gl.createBuffer(), qBuf = gl.createBuffer();
@@ -480,11 +515,29 @@ export function createWebGL2(canvas, { preserveDrawingBuffer = false } = {}) {
     gl.activeTexture(gl.TEXTURE0);
   };
 
+  // (PER-PASS GPU TIMES (`gpuTiming`, tools): a TIME_ELAPSED query per pass, read back frames later (only after the page returns to
+  // its event loop: a tool must yield between frames); off: nothing)
+  const tq = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+  let qOpen = null;
+  const qPend = [];
+  const gt = (name) => {
+    if (!gpuTiming.on || !tq) return;
+    if (qOpen) { gl.endQuery(tq.TIME_ELAPSED_EXT); qPend.push(qOpen); qOpen = null; }
+    if (name) { const q = gl.createQuery(); gl.beginQuery(tq.TIME_ELAPSED_EXT, q); qOpen = { q, name }; }
+  };
+  const gtCollect = () => {
+    while (qPend.length && gl.getQueryParameter(qPend[0].q, gl.QUERY_RESULT_AVAILABLE)) {
+      const { q, name } = qPend.shift();
+      if (!gl.getParameter(tq.GPU_DISJOINT_EXT)) { const S = gpuTiming.sums; S[name] = (S[name] || 0) + gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6; if (name === 'resolve') gpuTiming.frames++; }
+      gl.deleteQuery(q);
+    }
+  };
   function render(F, { darkMode = false } = {}) {
+    if (tq && (gpuTiming.on || qPend.length)) gtCollect();
     const t0 = performance.now();
     const W = canvas.width, H = canvas.height, fit = F.fit;
     const xf = [fit, W / 2 - (fit * DESIGN_WIDTH) / 2, H / 2 - (fit * DESIGN_HEIGHT) / 2, 0];
-    const plan = frame.plan(F);
+    const plan = F.plan || frame.plan(F);   // (F.plan: planned by the frame worker, illusion/frameWorker.js)
     const t1 = performance.now();
     const { sSink, cSink, fSink } = plan;
     gl.bindBuffer(gl.ARRAY_BUFFER, sBuf);
@@ -493,12 +546,21 @@ export function createWebGL2(canvas, { preserveDrawingBuffer = false } = {}) {
     gl.bufferData(gl.ARRAY_BUFFER, cSink.f.subarray(0, cSink.n * 8), gl.STREAM_DRAW);
     if (fSink.n) { gl.bindBuffer(gl.ARRAY_BUFFER, fBuf); gl.bufferData(gl.ARRAY_BUFFER, fSink.f.subarray(0, fSink.n * FADE_STRIDE), gl.STREAM_DRAW); }
     if (plan.bSink.n) { gl.bindBuffer(gl.ARRAY_BUFFER, bBuf); gl.bufferData(gl.ARRAY_BUFFER, plan.bSink.f.subarray(0, plan.bSink.n * BAND_STRIDE), gl.STREAM_DRAW); }
+    gt('masks');
     if (plan.masks.length) {   // the fades' masks into the atlas, blurred
       if (!atlasA) makeAtlas();
+      let used = 0;
+      for (const M of plan.masks) used = Math.max(used, M.tile[1] + M.tile[3]);
+      used = Math.min(ATLAS, used + 2);
+      sizeMasks(used);
+      // (the tiles live in GL rows [mh - used, mh) of the buffer AND of the atlas textures (texel row y from the top at GL row mh - y;
+      // the fades and bands read it so: uniform `top`): a resolving blit must copy a rectangle onto the same rectangle (WebGL2), and
+      // the rows only move by whole 256s, so the rasterization is the same)
+      const mh = atlasMh;
       gl.bindFramebuffer(gl.FRAMEBUFFER, atlasFbM);
-      gl.viewport(0, 0, ATLAS, ATLAS);
+      gl.viewport(0, 0, ATLAS, mh);
       gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE); gl.enable(gl.SCISSOR_TEST);
-      const sc = (M) => gl.scissor(M.tile[0], ATLAS - M.tile[1] - M.tile[3], M.tile[2], M.tile[3]);
+      const sc = (M) => gl.scissor(M.tile[0], mh - M.tile[1] - M.tile[3], M.tile[2], M.tile[3]);
       for (const M of plan.masks) {
         sc(M);
         gl.colorMask(true, true, true, true); gl.stencilMask(0xff); gl.clearColor(0, 0, 0, 0); gl.clearStencil(0);
@@ -507,7 +569,7 @@ export function createWebGL2(canvas, { preserveDrawingBuffer = false } = {}) {
           if (r[1] <= r[0]) continue;
           gl.enable(gl.STENCIL_TEST);
           gl.useProgram(stencilP.p); gl.bindVertexArray(sVao);
-          gl.uniform4f(stencilP.u.xf, M.xf[0], M.xf[1], M.xf[2], 0); gl.uniform2f(stencilP.u.size, ATLAS, ATLAS);
+          gl.uniform4f(stencilP.u.xf, M.xf[0], M.xf[1], M.xf[2], 0); gl.uniform2f(stencilP.u.size, ATLAS, mh);
           gl.colorMask(false, false, false, false);
           gl.stencilFunc(gl.ALWAYS, 0, 0xff);
           gl.stencilOpSeparate(gl.FRONT, gl.KEEP, gl.KEEP, gl.INCR_WRAP); gl.stencilOpSeparate(gl.BACK, gl.KEEP, gl.KEEP, gl.DECR_WRAP);
@@ -523,21 +585,32 @@ export function createWebGL2(canvas, { preserveDrawingBuffer = false } = {}) {
       }
       // (resolved into A: the rows the tiles use, scissor off (it clips a blit too))
       gl.disable(gl.SCISSOR_TEST);
-      let used = 0;
-      for (const M of plan.masks) used = Math.max(used, M.tile[1] + M.tile[3]);
-      used = Math.min(ATLAS, used + 2);
+      gt('maskResolve');
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, atlasFbM); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, atlasFbA);
-      gl.blitFramebuffer(0, ATLAS - used, ATLAS, ATLAS, 0, ATLAS - used, ATLAS, ATLAS, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.blitFramebuffer(0, mh - used, ATLAS, mh, 0, mh - used, ATLAS, mh, gl.COLOR_BUFFER_BIT, gl.NEAREST);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
       gl.enable(gl.SCISSOR_TEST);
-      gl.useProgram(blurP.p); gl.bindVertexArray(qVao); gl.activeTexture(gl.TEXTURE0); gl.uniform1i(blurP.u.src, 0);
+      gt('blur');
+      gl.bindVertexArray(qVao); gl.activeTexture(gl.TEXTURE0);
+      const sb = (M) => gl.scissor(M.blur[0], mh - M.blur[1] - M.blur[3], M.blur[2], M.blur[3]);   // (the blurred texels)
       for (const [fb, tex, dx, dy] of [[atlasFbB, atlasA, 1, 0], [atlasFbA, atlasB, 0, 1]]) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform2f(blurP.u.dir, dx, dy);
-        for (const M of plan.masks) { sc(M); gl.uniform1f(blurP.u.sigma, M.sigma); gl.drawArrays(gl.TRIANGLES, 0, 6); }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.useProgram(blurP.p); gl.uniform1i(blurP.u.src, 0); gl.uniform2f(blurP.u.dir, dx, dy);
+        for (const M of plan.masks) { if (dx && M.from) continue; sb(M); gl.uniform1f(blurP.u.sigma, M.sigma); gl.drawArrays(gl.TRIANGLES, 0, 6); }
+        if (dx) {   // (the derived tiles: their footprints in the source's raw mask, then along x; GL y runs up: oy flipped)
+          gl.useProgram(deriveP.p); gl.uniform1i(deriveP.u.src, 0); gl.uniform1f(deriveP.u.atlas, ATLAS);
+          for (const M of plan.masks) {
+            if (!M.from) continue;
+            const [R, ox, oy] = M.from;
+            sb(M); gl.uniform1f(deriveP.u.sigma, M.sigma); gl.uniform4f(deriveP.u.from, R, ox, mh * (1 - R) - oy, Math.min(4, Math.max(1, Math.ceil(R / 2))));
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+          }
+        }
       }
       gl.bindTexture(gl.TEXTURE_2D, null);
       gl.disable(gl.SCISSOR_TEST);
     }
+    gt('clear+sky');
     target(W, H);
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.viewport(0, 0, W, H);
@@ -547,7 +620,7 @@ export function createWebGL2(canvas, { preserveDrawingBuffer = false } = {}) {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
     gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
     if (F.sky) {
-      const P = skyParams(F.view, { projectPoint: F.projectPoint, camPos: F.camPos, forward: F.forward, light, sunDisc: F.sky.sunDisc });
+      const P = F.skyP || skyParams(F.view, { projectPoint: F.projectPoint, camPos: F.camPos, forward: F.forward, light, sunDisc: F.sky.sunDisc });   // (skyP: from the frame worker)
       gl.disable(gl.DEPTH_TEST); gl.disable(gl.STENCIL_TEST);
       gl.useProgram(skyP.p);
       gl.uniform4fv(skyP.u.xf, xf); gl.uniform2f(skyP.u.size, W, H);
@@ -592,19 +665,22 @@ export function createWebGL2(canvas, { preserveDrawingBuffer = false } = {}) {
       gl.drawArrays(gl.TRIANGLES, r[0], r[1] - r[0]);
     };
     gl.disable(gl.STENCIL_TEST);   // the ground underlay: plain quads at the farthest depth
+    gt('under');
     boxes(plan.under, { color: true, func: gl.ALWAYS });
     gl.enable(gl.STENCIL_TEST);
     // fills blend by their opacity (1 but for fading pieces), the canvas's alpha kept
     gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+    gt('fills');
     for (const G of plan.fills) {
       winding(G.tris, 0xff);
       boxes(G.boxes, { color: true, func: gl.NOTEQUAL, zfail: gl.ZERO, zpass: gl.ZERO });
     }
     // the skins' FADES (plan.js): the skin's winding, then the fade's color by its tile's blurred mask, blended, no depth write
+    gt('fades+bands');
     if (plan.fades.length) {
-      gl.useProgram(fadeP.p); gl.uniform4fv(fadeP.u.xf, xf); gl.uniform2f(fadeP.u.size, W, H); gl.uniform1f(fadeP.u.atlas, ATLAS);
+      gl.useProgram(fadeP.p); gl.uniform4fv(fadeP.u.xf, xf); gl.uniform2f(fadeP.u.size, W, H); gl.uniform1f(fadeP.u.atlas, ATLAS); gl.uniform1f(fadeP.u.top, atlasMh);
       gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, atlasA); gl.uniform1i(fadeP.u.mask, 2); gl.activeTexture(gl.TEXTURE0);
-      gl.useProgram(bandP.p); gl.uniform4fv(bandP.u.xf, xf); gl.uniform2f(bandP.u.size, W, H); gl.uniform1f(bandP.u.atlas, ATLAS);
+      gl.useProgram(bandP.p); gl.uniform4fv(bandP.u.xf, xf); gl.uniform2f(bandP.u.size, W, H); gl.uniform1f(bandP.u.atlas, ATLAS); gl.uniform1f(bandP.u.top, atlasMh);
       gl.uniform1i(bandP.u.mask, 2); gl.uniform1i(bandP.u.rec, 3);
       // (the bands' recipes: RECIPE_W rgba32f texels a row)
       const R = plan.recipes;
@@ -615,22 +691,26 @@ export function createWebGL2(canvas, { preserveDrawingBuffer = false } = {}) {
       }
       gl.activeTexture(gl.TEXTURE0);
       for (const G of plan.fades) {
+        gt('fade:winding');
         winding(G.tris, 0xff);
-        // (the fades by their tiles, then the border bands per pixel (a group's entries have disjoint skin boxes))
-        for (const [r, prog, vao] of [[G.boxes, fadeP, fVao], [G.bands, bandP, bVao]]) {
-          if (r[1] <= r[0]) continue;
-          gl.useProgram(prog.p); gl.bindVertexArray(vao);
+        // (the covers in entry order (plan.js G.runs: a skin's fades, then its bands), the skin's winding kept for the next cover)
+        for (const [band, r] of G.runs) {
+          const prog = band ? bandP : fadeP;
+          gt(band ? 'band:cover' : 'fade:cover');
+          gl.useProgram(prog.p); gl.bindVertexArray(band ? bVao : fVao);
           gl.colorMask(true, true, true, true);
           gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(false);
-          gl.stencilMask(0xff); gl.stencilFunc(gl.NOTEQUAL, 0, 0xff); gl.stencilOp(gl.KEEP, gl.ZERO, gl.ZERO);
+          gl.stencilMask(0xff); gl.stencilFunc(gl.NOTEQUAL, 0, 0xff); gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
           gl.drawArrays(gl.TRIANGLES, r[0], r[1] - r[0]);
         }
+        gt('fade:clear');
         boxes(G.clear, { func: gl.NOTEQUAL, zpass: gl.ZERO });
       }
     }
     gl.disable(gl.BLEND);
     // crescents: the moved shape's winding (all bits) turned into a flag, bit 7 = OUTSIDE it (a tube's chain of loops is a union:
     // nonzero, not parity); then the shape's winding in bits 0-6, cleared where bit 7 is not set, and the crescent color there
+    gt('crescents');
     for (const G of plan.crescents) {
       winding(G.moved, 0xff);
       boxes(G.movedBoxes, { func: gl.EQUAL, ref: 0, write: 0x80, zpass: gl.INVERT });          // winding 0: 0x80
@@ -640,6 +720,7 @@ export function createWebGL2(canvas, { preserveDrawingBuffer = false } = {}) {
       boxes(G.boxes, { color: true, func: gl.NOTEQUAL, fmask: 0x7f, zfail: gl.ZERO, zpass: gl.ZERO });
       boxes(G.movedBoxes, { func: gl.ALWAYS, zpass: gl.ZERO });                                  // anything left: 0
     }
+    gt('shadows');
     if (plan.shadows.length) {
       const [mul, add] = shadeOverlay().map((x) => rgbOf(x.color));
       for (const G of plan.shadows) {
@@ -661,10 +742,12 @@ export function createWebGL2(canvas, { preserveDrawingBuffer = false } = {}) {
     gl.bindVertexArray(null);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbo);   // resolve onto the canvas
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    gt('resolve');
     gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gt(null);
     const t2 = performance.now();
     const st = F.stats;
-    st.buildMs = F.t1 - F.t0; st.prepMs = t1 - t0; st.drawMs = t2 - t0;
+    st.buildMs = F.t1 - F.t0; st.prepMs = F.plan ? F.planMs : t1 - t0; st.drawMs = t2 - t0;
     st.groups = plan.fills.length + plan.crescents.length; st.pieces = plan.entries; st.shadows = plan.shadows.length;
     st.vertices = sSink.n + cSink.n; st.frame = F.frameNo; st.samples = samples;
     return st;

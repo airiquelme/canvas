@@ -250,7 +250,18 @@ that fraction of its parent's turns; precomputeRig ignores turns that move a pru
   ends jumped 20 degrees). The stretch's middle is taken ALONG THE IMAGE (its own parameter, `ellipseParam`), not by normal
   angle (2026-12-10, the user: at pos -19, 103, -112, yaw 85, pitch -16, flex 99 the kneecap's blue line vanished: kneeAbove
   was 2 px thick, its normals crowd at the tips, the normal-angle middle fell on the pit tip at the thigh loop's corner, both
-  stretches read free, the longer (thigh-side flank) won, and the front side ran from the knee's front to its pit). Also `hullSides` drops a TOUCHING PAIR (`dropTouches`: zero-length edges i -> j, j -> i at one point,
+  stretches read free, the longer (thigh-side flank) won, and the front side ran from the knee's front to its pit). The free arc
+  is ALL BUT THE LONGEST COVERED stretch (the part's body side, by length along the image), covered gaps between spanned (2026-12-10,
+  the user: at pos -57, 186, -14, yaw 2, pitch -70, flex 103 one knee line per knee was missing: seen from above the contact patch
+  stuck out past kneeAbove, the thigh's outline went round it, the free side split in two, the longest FREE stretch ended at the
+  patch mid ring and the knee's side ran across the knee).
+  KNEE SIDE THROUGH THE PATCH (2026-12-10, the user: pos -58, 222, -64, yaw 52, pitch -56, knee 126, one knee line "in the
+  middle", a triangle gap): seen from behind and above, the contact patch lies across the knee and its end sticks out past both
+  knee rings; the thigh's and calf's outlines come off the patch by straight runs to their knee rings, and joinSide's cubic joined
+  the runs' ring ends straight across, leaving the triangle (patch end, two ring ends) to no part. When BOTH ends of a knee side
+  are the ring ends of runs from the same patch (paths tagged `via` where the runs are built), the side is: ring A -> patch (the
+  thigh's run), the patch's arc round its end (the short way), patch -> ring B (the calf's run): the knee fills up to the crease's
+  end and its line lies on the neighbors' lines. Also `hullSides` drops a TOUCHING PAIR (`dropTouches`: zero-length edges i -> j, j -> i at one point,
   within 0.01 px): the knee's rings share their hinge point, seen from behind both outlines are tangent there and rounding gave
   the hull two extra edges on every other flex step (the knee drawn with 4 sides, 100 px flicker). Checked (Node sweeps, 400
   steps each, yaw / move / orbit at flex 30, 87, 140; flex 140 - 162 from 7 views): no jumps of the knee itself. LEFT (the shin's
@@ -433,18 +444,64 @@ its side, between the knees and in the knee pit (flex 0 / 100): no NaN, no jumps
 frame per ring, the fades' exempt hulls' arcs within EXEMPT_TOL 1 px). Also fixed: a segment's side paths were oriented by which
 end lay nearer a's image's center; close up (a huge image) that flipped and the fill between the two sides crossed itself.
 
-TODO, PROPOSED (2026-12-10, waiting for the user's OK): SHAPES FROM THE EYE'S POSITION ONLY. The user: at pos 33, 139, -26, yaw
-151, flex 99, pitching up / down, the thigh suddenly shrinks / inflates slightly. Found (probes, no rings dropped, no stand-ins):
-the left thigh is on a chart from pitch -49.5 to -31.5 (legOpening just above the eye, near its plane), the right one until -49.5.
-On a chart that only turns with the camera the chart stays FIXED in space (its turn fell 0.022 -> 0.004 rad as pitch rose), so
-the thigh's shape is frozen; on the real camera its BENT sides (built in screen space: chord, bend angle; not invariant under the
-homography a pure turn is) reshape every degree. The switch is continuous (no jump in the outline) but the rate changes at once
-(area +0.7% -> +1.4% per 0.25 degree): the thigh starts / stops breathing. Plan: every rig always built on ONE chart aimed from
-the eye toward the rig (turned more only where a part needs CHART_MU), mapped by homography (chartMap) to the screen: a pure
-camera turn reshapes nothing, no chart / real switch. Thigh, knee and shin share that chart, so the knee's joins (freeArc) still
-read their neighbors' outlines; objects alone on their own chart only near the eye's plane, as now. Bonus: while only the camera
-turns, the chart-space skin is reused exactly and only remapped (today's affine reuse fails on a turn). Cost: the homography map
-per rig per frame (charted objects already pay it). Check fades / bands / reuse / plan.js paths that assume the real projection.
+THE RIG'S CHART: SHAPES FROM THE EYE'S POSITION ONLY (2026-12-10, built; illusionRender.js `rigAim`, `rigBasisOf`, the jobs).
+The user: at pos 33, 139, -26, yaw 151, flex 99, pitching up / down, the thigh suddenly shrank / inflated slightly. Found (probes;
+no rings dropped, no stand-ins): the left thigh was on a chart from pitch -49.5 to -31.5 (legOpening just above the eye), the right
+one until -49.5. A chart that only turns with the camera stays FIXED in space (its turn fell 0.022 -> 0.004 rad as pitch rose), so
+the thigh was frozen; on the real camera its BENT sides (built on screen: chord, bend angle; not invariant under the homography a
+pure turn is) reshaped every degree. No jump in the outline, but the rate changed at once (area +0.7% -> +1.4% per 0.25 degree).
+Now every rig's main job is built on ONE chart (`rigBasisOf`: up from the world's up, the camera's when looking straight along it;
+a roll only turns the picture) and mapped to the screen by `chartMap` like any chart; objects short of margin there get their own
+chart turned from it (chartFor from the rig's basis). Debug purple rings / balls / curves are drawn from 3D on the real screen
+(`dbgRings`, `dbgBalls`, circleRuns on realH); the other Debug lines, nails, skins, textures and the fades' exempt hulls (on a
+COPY of the shading: the kept skin holds the chart's own) go through the map. Checked: the pitch sweep -60 .. -15 at the thigh
+view has no irregular step (Debug on and off), no NaN.
+- AIM (`rigAim` -> `bestAim`), IN CLOSED FORM (the user: no sampling or iterating where the shapes' formulas do): the direction
+  making the least BOUNDING margin (f . d - radius / D per part: a ring's radius, an ellipsoid's largest semi-axis) the largest,
+  exactly (geometry.js `maxMinCap`: fixed by one, two or three parts, each case a formula; found incrementally as the smallest
+  enclosing circle, with a final check; matched brute force over 300 random sets). Parts that could not get CHART_MU even looked
+  straight at are left out (the eye in the foot dragged the aim to itself: worst margin -2). Continuous in the eye (one optimum),
+  with kinks where the fixing parts change. Tried and dropped: the mean of the parts' directions (the toes' many balls pulled it to
+  the feet: the legs' parts went on charts of their own twice as often, 0.41 -> 0.88 a frame); the soft minimum's maximum (AIM_K
+  400) by gradient ascent (60 steps, 1.1 ms a frame) then Newton in the tangent plane (5 - 8 steps, 0.3 - 0.6 ms): smooth but
+  iterative, and a bug on the way (steps accepted on the active parts alone ended worse than the mean).
+- `chartFor` EXACT too: g the best (by exact margins) of bestAim and the plain candidates (mean, each, each pair); the turn the least
+  root over all parts of margin(a) = want, each a quartic in tan(a / 2) (geometry.js `polyRealRoots`: Ferrari, Cardano), checked
+  at each root. Before: 300 supergradient steps and 40 bisections.
+- BAND FRONT ARC BY BOTH PARTS' SURFACES (2026-12-10, the user: pos 15, 114, -41, yaw 127, pitch -26, knee 118, a light patch on
+  the thigh): the thigh's band at kneeAbove, its recipe mixing the hidden knee's and shin's tones and light fades. arcOf's `faces`
+  took the ring's normal in its own plane (a straight tube); the thigh tapers to the knee, so seen from its thick end the ring's near
+  half faces away on the thigh's real surface and lies behind its bulk. Now a ring point is front only if it faces the eye on BOTH
+  parts it joins: per part the tangent plane through the ring's tangent line touching the part's other balls / rings (its hull;
+  supports exact for rings and squashed balls, 3 fixed-point steps for the support's dependence on the normal). A part's convex,
+  so facing away from it means hidden by it. A side with no part built (the leg opening's torso) is not tested. (A diagnostic trap:
+  `borderBands.color` does not recolor a band with a recipe: the shader uses the recipe.)
+- BENT SIDES IN A FRAME OF THEIR OWN (2026-12-10, the user: pos -32, 153, 5, yaw 6, pitch -71, knee 124, a huge triangle gap down
+  the left calf): bentSide turns its ends by a NORMAL ANGLE on the images and rounds by a WEIGHT, and joinSide's cubic takes
+  lengths: none survives a change of chart. On the shin's chart (turned just enough to hold it) the ankle ring's image was ~20x
+  stretched and the turn slid the left side's end across to the right side's: shinL 147k -> 117k px. Now every bent side (bentInv,
+  all six bentSide calls) and the knee's joinSide (turned ends and curve) are built in the frame aimed at the bisector of the
+  side's two tangent rays (sideLocal: the images and tangent points mapped there exactly, roll and scale irrelevant), then mapped
+  back exactly (chartMap.line). So a side's shape depends on the eye's position and its pair only, whatever chart its object is on.
+  Cost ~0.2 ms a frame (a local hull per side instead of mapping the tangent points: 1 ms).
+- FLAT ARCS in the map (2026-12-10, the user: shins flickering, pos -85, 223, 2, yaw -5, pitch -67, knee 100): an arc whose mapped
+  ellipse is flat (a small ring edge on after the homography, minor axis rounding to 0) got NaN t0, t1 (arcParam divides by the
+  area) and the GPU dropped the whole part; with every rig mapped every frame it now showed. `mapArcH` sends a flat or non-finite
+  result the exact conic way (homRuns), as an arc at the clip.
+- `chartMap.affine` EXACT: the tangent map at the box's center, its error bound max|sigma| max|J d| / (1 + min sigma) from the
+  4 corners (sigma = (Z(p) - Z0) / Z0); before a least-squares fit checked on a 5 x 5 grid.
+- REUSE on the rig's chart: compared there (keptMap), so a camera that only turns keeps the whole skin; allowed with objects on
+  charts of their own while the same are (offKey = the skipped objects). Each kept record is placed on the screen by the chart's
+  homography folded into M when within MODEL_REUSE_PX of an affine map over its box (`chartMap.affine`: the GPU's cached triangles
+  serve), else mapped exactly (job.map) and triangulated afresh. An object's own chart job is still built every frame.
+- BUDGET (WebGL2, this machine, ms mean, old and new run back to back; build / render): camera turning at the thigh view
+  7.37 / 3.56 -> 1.85 / 3.63 (reuse now works close up: before, any charted object disabled it); yaw turn close 7.82 / 3.55 ->
+  1.94 / 4.19; far turn 1.77 / 1.21 -> 1.95 / 1.66; still, close 7.09 / 3.37 -> 1.80 / 4.01. EYE MOVING costs more, now mostly
+  the mapping (the aim is closed form): orbit at 90 units 3.23 -> 3.84; random views at 45 / 70 / 100 / 150 / 400 / 1200 units
+  2.28 / 1.50 / 2.10 / 2.35 / 2.04 / 1.13 -> 2.87 / 2.13 / 2.88 / 3.21 / 2.86 / 1.93; modelBench (knees, 2 runs each) build
+  4.33 / 6.92 / 4.45 / 2.71 -> 5.99 / 8.27 / 5.18 / 3.09 at foot 220 / 110 / 45 / 15 px, backend the same. (The Newton aim was
+  about +1.5 ms a moved frame; closed form +0.4 - 1.7.) Charted objects per frame: equal or fewer. Idea if it matters: map arcs
+  without arcThrough's atan2s.
 
 ## Model scene (`?scene=model`, 2026-11-29)
 RULE (the user, 2026-11-30): the RED skeleton keeps relative distances so what goes over it stays consistent; every purple ball /
@@ -1239,6 +1296,109 @@ per screen refresh): a frame is drawn when its due time has come (3 ms margin fo
 later, so the average holds on 60 / 120 / 144 Hz screens; skipped refreshes are folded into the next frame's dt.
 Budget (30 fps): 33.3 ms is a cliff on a 60 Hz screen (a 34 ms frame shows at 20 fps); aim at ~25 ms total on minimum hardware,
 renderer JS ~12 ms.
+
+## MODEL SCENE OPTIMIZATION REVIEW (2026-12-10, measured; items 1 - 4 done the same day, below)
+Machine: Intel Iris Xe (ANGLE D3D11), 12 cores. One rig, knee 100, Light on, Debug off, 1600 x 900, eye orbiting at 90 units: build
+4.4 - 4.8 ms, backend JS 1.7 (plan 1.3: skins' tessellation 1.0), GPU about 6 ms. GPU by pass (each with a sync, ~0.35 ms of it the
+sync): masks 1.4, mask resolve 2.3, blur 1.8, fills 0.7, fades + bands 1.5, clear 0.45, resolve 0.4: the FADE ATLAS is about 60% of
+the GPU and barely shrinks far away (far 500: 0.9 / 1.8 / 1.1). 4 rigs (crowd 2): build 16.4, backend 5.9, total 44.8 ms at close
+size: costs scale with parts, so a whole figure (3 - 4x today's parts) would not fit as is.
+- Mask resolve: ANGLE resolves the WHOLE 2048 x 2048 4x buffer whatever the blit's rectangle: a 2048 x 768 buffer took it 2.3 ->
+  1.4 - 1.8 and the blur 1.8 -> 1.2 (same pixels). Blits per tile: slower (3.4). MASK_SAMPLES 2: no gain. Blur weights
+  precomputed (no exp): no gain. FADE_TILE_SIGMA 1.5: -0.3 ms or so, in the noise.
+- Build: hullSides 95 calls a frame, 26 memo hits, 69 computed (63 of 2 images, 6 of 3) 0.69 ms (sampled walk); rigAim's maxMinCap
+  0.29; booleans (loopMinusEllipse, subtractPolygon, conicRoots' search) ~0.4; chart mapping (mapSkin) 0.44; fades' bands and
+  borders (bordersOf, bandsOf, settle) ~0.7; GC 0.26. Far away (500 units) the build is no cheaper (4.8).
+- Turning only (kept skin): build 1.3, backend JS 2.0, GPU wait 3.7.
+Candidates in the report to the user that day: the mask buffer sized to the tiles; one mask raster per part for both fades;
+closed-form hull of two images (common tangents, a quartic), rigAim warm-started, arc-arc hits by quartic; build + plan in a
+worker (a frame's latency); reuse of far parts' skins when the eye moves.
+
+**Done (2026-12-10), each checked pixel-equal or root-equal:**
+- MASK BUFFER SIZED TO THE TILES (webgl2.js `sizeMasks`, webgpu.js the same): the multisampled color + stencil hold the atlas'
+  top `atlasMh` rows (256-row steps; grown at once, shrunk after 30 frames under half). WebGL2: the tiles sit in GL rows
+  [mh - used, mh) of the buffer AND of the atlas textures (a resolving blit must copy a rectangle onto the same one; a negative
+  viewport origin, tried first, was clamped by ANGLE and moved every mask), the fade / band shaders read texel row y at
+  `(top - y) / atlas` (uniform `top` = atlasMh). WebGPU: resolved into a texture of the buffer's size, then
+  copyTextureToTexture into A. Frames: WebGL2 within 1 level in <= 61 channels (texture lookup rounding), WebGPU identical.
+- HULL OF TWO IMAGES IN CLOSED FORM (geometry.js `hullTwo`, used by hullSides for n = 2, the walk as fallback when the
+  roots make no sense): h0 = h1 squared twice is a quartic in tan t; each root t and t + pi kept where h0 = h1. A point image
+  (Q = 0) makes the quartic a square: W's quadratic instead. 4000 random pairs (crossing, nested, points) against a dense
+  envelope: same sides, angles within 1e-8. ~5 us a call.
+- polyRealRoots SCALED: a quartic in tan t with a root near 8000 and the others under 5 lost every root in Ferrari (the depressed
+  terms 1e15 apart): solved for x / lam (lam = max |a_k|^(1/k)), roots polished by Newton on the original.
+- rigAim WARM START (`aimOf`): last frame's active parts first in maxMinCap's constraint list (same optimum).
+- conicRoots IN CLOSED FORM: G along the arc is a trigonometric quartic, so is G'; in z = tan(s / 2) (s from the arc's middle)
+  polynomial quartics; G' 's roots cut the arc into monotone pieces, a sign change in one is bracketed Newton. Plus an exact
+  early-out (|K0| > |(K1, K2)| + |(K3, K4)|: no root). 20000 random arc / conic pairs: the old search MISSED crossings in 429
+  (2%, near-tangent pairs, checked by a dense sign scan), the new one none; same roots to 4e-14 elsewhere; time about equal.
+- THE BAND FRONT ARC'S SURFACE TEST (arcOf `faces`, added the same day for the thigh's light patch) was most of the build: 1408
+  calls a frame (8 rings x (96 samples + 2 edges x 20 bisections x 2 calls)), ~7 solids each by 3 fixed-point steps with
+  allocations: build 17 - 21 ms (modelBench, webgl2, Light on). Now 48 samples, one call per bisection step (14 steps, ~1e-5 rad),
+  one exact step for a round ball, nothing allocated: build 6.4 - 11 ms (profile: faces 14 -> 2.5 ms a frame).
+- ONE MASK RASTER PER PART (plan.js `pairs`, `fadeShare`; backends' DERIVE pass): a part's dark and light fades blur the same
+  mask (skin + exempt) by different sigmas at different tile scales. Only the sharper one's tile is rasterized, over the region
+  both need (the wider pad), blurred only over its own region (`M.blur`); the wider one's coarser tile (`M.from` = [R, ox, oy]:
+  source texel = R coarse + o) is made in its first blur pass from that raw raster: each coarse texel its footprint's mean (n x n
+  bilinear samples, n = ceil(R / 2) up to 4), then the x Gaussian. Frames within 4 levels of the separate rasters (WebGL2 and
+  WebGPU alike: the area mean instead of a coarse 4x raster). modelBench total 19.7 / 17.4 / 16.7 / 9.4 -> 16.2 / 14.1 / 11.0 /
+  6.9 ms (foot 220 / 110 / 45 / 15 px). WebGPU's atlas layout now has a filtering sampler (binding 2) and a filterable texture.
+- THE FRAME WORKER (illusion/frameWorker.js, the user's decision: a frame of latency): ?scene=model with a GPU backend builds AND
+  plans each frame in a module worker; main.js only draws (`F.plan`, `F.skyP` ready made; the backends plan / compute the sky
+  themselves without them). The plan's typed arrays are cut to their used length and transferred (no clone of the frame's
+  skins); the worker keeps its own scene, so main.js sends with each request the state the build reads (`requestFrame`: camera,
+  debug, strokes, skinFill, lighting, focus, light, borderBands) and the pose (`buildModel`). One request out at a time; asked
+  while busy, the next goes when it returns, with the state then; a frame is drawn when it arrives. The Debug overlay (#game) is
+  the worker's OffscreenCanvas (no 2D context on the main thread then; its size set by the worker). ?worker=0: as before.
+  Same pixels (screenshot bytes identical with Debug on). Flying (headless): main thread JS a frame 5.7 - 7.3 -> 0.4 ms, 30 fps.
+- FACES: MEMO, WARM START, LEANER (arcOf, `r.faceMemo`): the facing arc per ring is kept and reused while the eye's position,
+  the view's direction (the eye's plane test), fit and Debug (the leg tiers morph balls) are the same; else last frame's arc is
+  checked (12 samples in it, 8 outside) and its ends found from where they were (steps doubling from 1e-3 rad, halved to 8e-6
+  rad); anything off: the full search. The test itself: per side its solids flattened once, no allocation, sqrt for Math.hypot
+  (slow in V8), angles wrapped by a branch: 2.9 -> 1.5 us a call. Moving eye: 608 -> ~393 calls a frame, arcOf 1.5 -> 0.8 ms.
+  Same pixels (single frames identical).
+- PER-OBJECT REUSE (`r.keptObj`, `depsOf`, `emitKept`; Debug off): the whole rig failing reuse, each object (foot, segment) built
+  on the rig's chart keeps its own record and is redrawn under its own affine map while its images AND its neighbors' (objects
+  sharing a border ring: joins and patch cuts use their lines) stay within MODEL_REUSE_PX, with the whole rig's checks (its
+  side's tiers, shading, toes' turn). A reused object is skipped as one off screen (its pieces unbuilt); all lines are still
+  built (`need` ignores objects), so neighbors' joins are the same either way; every object reused: nothing built. With objects
+  reused r.kept is null (incomplete set). Measured (orbit 0.7 deg a frame / a quarter of that): objects reused a frame of 8 at
+  radius 120 / 250 / 600: 0 / 0 / 4.1, slow 0.1 / 1.4 / 5.0. Even an object's own images alone (tried) pass nothing at 250 at
+  full speed: perspective moves them off any affine map by > 0.25 px a frame. So it pays far away or moving slowly.
+- BUDGET MEASUREMENT: HEADLESS RUNS START IN TURBO. The first ~3 - 5 s of load run about twice as fast (build, plan and GPU
+  alike: the same still view went 1.06 / 1.88 / 4.70 -> 1.86 / 3.93 / 8.4 ms after 100 frames, plan sizes identical, a 20 s
+  pause did not restore it): the slower state is the SUSTAINED one, and whichever mode a bench runs first looks best. Compare
+  versions in ONE page (both module trees, `/src` and a copy), after a 10 s warm-up, interleaved ABAB (scratchpad budget2.mjs).
+  Sustained, this round (build / backend JS / GPU wait = total ms, OLD -> NEW):
+  r120 orbit 12.4 / 3.9 / 11.6 = 27.9 -> 11.0 / 4.0 / 13.8 = 28.7; slow 12.5 -> 10.3 build; turn 5.6 -> 3.2; still 4.7 -> 1.7.
+  r250 orbit 12.0 -> 9.8 build (27.1 -> 26.9 total); slow 10.4 -> 8.3; turn 7.0 -> 5.3; still 5.1 -> 1.7 (16.3 -> 12.0 total).
+  r600 orbit 8.9 -> 6.6; slow 8.2 -> 5.7; turn 6.4 -> 4.3; still 5.0 -> 1.5. GPU wait unchanged by this round (pairs differ both
+  ways by 1 - 2 ms: noise). With the frame worker (main.js), build + plan run off the main thread: a frame costs about
+  max(worker build + plan, main draw + GPU), not their sum.
+- FRAME WORKER NOW OPT-IN (?worker=1; the user: no input delay, it is for a game): flying headless, input read -> frame drawn
+  (CPU side) 10.6 - 14.7 ms mean (p95 14 - 31) with the worker, 8.2 - 8.4 (p95 11 - 12) on the main thread: messages and
+  thread hand-offs cost more than the build moved, and at the 30 fps cap the main thread has time to spare. No pipelining was
+  ever done (that would add a whole frame).
+- REAL GPU TIME (webgl2.js `gpuTiming`: TIME_ELAPSED queries per pass; results only after yielding to the event loop): the
+  benches' "GPU wait" (11 - 14 ms) was mostly the readback stall. Sustained, r120 moving 5.4 - 5.8 ms: masks 0.46, mask resolve
+  0.15, blur 0.19, clear + sky 0.35, fills 0.48, fades' re-winding of the skins 0.72 + clearing 0.36, fade covers 0.47, BAND
+  covers 1.6 (the largest: per pixel over each band's whole box), final resolve 0.54; r250 2.8 ms. Candidates: band covers cut
+  to the band's reach along its arc (not its box); the fades reusing the fills' skin winding.
+- GPU ROUND (2026-12-10, pixel-identical in both backends; r120 moving GPU 5.8 -> 3.5 ms):
+  - BAND COVERS 1.6 -> 0.5 ms: the band shader returns alpha 0 where nil instead of `discard` (a shader that may discard keeps
+    the GPU from testing the stencil before it runs: every pixel of the band's box ran it, off the skin too). Tried first: the
+    cover as a strip of quads along the exact arc instead of the box: no gain once the stencil test runs early; dropped.
+  - ONE FADE GROUP PER SKIN (plan.js): a skin's fades and bands (consecutive entries, one T) share a group, the skin wound once
+    (each had its own group, the boxes overlapping: 4 - 5 windings of the same skin); covers drawn in entry order (G.runs) and
+    KEEP the stencil (both backends' fade / band pipelines), the group's clear after. Windings 0.72 -> 0.24, clears 0.36 -> 0.12.
+  - polyRealRoots ON SCALARS (geometry.js: quadRoots, cubicRoots, quarticRoots, scaledRoots): the same steps, no arrays or
+    closures; bit-identical to the old on 300k random / constructed cases, 4.5x faster (a frame's 0.45 ms -> 0.14, turbo).
+  - Left on the CPU: the build profile is flat (faces 0.55, loopTris 0.4, hulls, mapping, GC 0.3; turbo ms). Sustained totals that
+    day ran far below the earlier round's (build ~3 ms orbiting): the machine's state swings more than these changes.
+- PINNED (2026-12-11, the user): a STRUCTURAL change to the CPU build (beyond per-object reuse) is on hold, to reconsider only
+  when a frame gets close to the 33 ms budget (more parts of the figure, game logic).
+LEFT: the sustained orbit build is still ~10 - 11 ms close up (stages, r250, moving: lines 0.8, foot pieces 0.6, shading 1.0,
+mapping 0.5, setup 0.3 at turbo speed); the GPU wait ~11 - 14 ms while moving is now the larger share.
 
 ## Optimization backlog (these change pixels; verify each with the AA sim)
 - Batch joint capsules and the split cone into unions too (rule 3).

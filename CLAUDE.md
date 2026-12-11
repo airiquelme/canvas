@@ -34,7 +34,8 @@ Chrome: `C:\Program Files\Google\Chrome\Application\chrome.exe` (headless screen
 `src/illusion/`: `illusionRender.js` (`buildIllusionFrame`, `buildModelScene`, skins, fades, bands, overlay), meadow scene
 (`meadow.js`, `terrain.js`, `patch.js`, `grass.js`, `light.js`, `shadow.js`, `lamps.js`, `grid.js`, `wind.js`, `sky.js`), shapes
 (`shape.js`, `capsule.js`, `curve.js`, `sheet.js`, `quad.js`, `egg.js`, `blend.js`, `marks.js`), `figure.js` (meadow figure),
-`cull.js`, `space.js`, `world.js`. `src/model/rig.js`: the model rig (RIG joints, RINGS, SOLIDS, SEGMENTS, SKIN, BUILD, tiers).
+`cull.js`, `space.js`, `world.js`, `frameWorker.js` (opt-in `?worker=1`: the model scene built + planned in a worker; OFF by default: it
+added input delay, the user wants none (a game). With it, new state the build reads must be added to main.js `requestFrame`'s `state`). `src/model/rig.js`: the model rig (RIG joints, RINGS, SOLIDS, SEGMENTS, SKIN, BUILD, tiers).
 `src/gpu/`: `plan.js` (frame plan: entries, depths, groups, triangles, fade atlas tiles, band recipes), `webgl2.js`, `webgpu.js`,
 `tessellate.js`, `backend.js`. `src/shells/`, `src/meshes/`: older renderers (shells scene, mesh demo scenes).
 `tools/`: `render/illusionCheck.mjs` (npm run check), `render/gpu/` (benches, pixel tests, modelBench), older geometry checks.
@@ -64,8 +65,9 @@ Chrome: `C:\Program Files\Google\Chrome\Application\chrome.exe` (headless screen
 - Knee: two hinged rings joined by curved lines (`flexBendOf`, `joinSide`, `freeArc`); calf / thigh contact patch (CLEAR).
 - OPEN: the knee (fill and kneecap curve) vanished at pos -13, 96, -142, yaw 88, pitch -9, flex 99; likely the edge-on ring
   free-arc bug fixed 2026-12-10 (NOTES: `freeIn`); recheck there.
-- TODO (proposed, needs the user's OK): shapes from the eye's POSITION only, every rig on one eye-aimed chart (NOTES: CHARTS,
-  "SHAPES FROM THE EYE'S POSITION ONLY"): fixes the thigh breathing when the camera turns across a chart switch.
+- RIG CHART: shapes depend on the eye's POSITION only: each rig is built on one chart aimed by `rigAim` and mapped to the
+  screen (`chartMap`); a camera turn only remaps (and reuses the kept skin). Bent sides are built in their own frame
+  (`sideLocal`: aimed at the side's tangent rays) and mapped, so no chart's stretch changes them. NOTES: CHARTS, "THE RIG'S CHART".
 
 ## Illusion engine (meadow and others), in brief
 Shapes are loops of lines and arcs filled nonzero; GPU: stencil-then-cover, draw order as depth, MSAA, exact curve triangles.

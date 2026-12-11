@@ -5,7 +5,7 @@ import { buildBasicScene, buildFullScene, buildShellScene, nodes, meshes } from 
 import { render } from './meshes/render.js';
 import { renderShells } from './shells/shellRender.js';
 import { shells } from './shells/shell.js';
-import { grass, silhouette, groundShade, meadowSun, editGround, groundEdits, buildMeadowScene, buildModelScene, buildPatchScene, buildPairsScene, buildSheetsScene, buildWorldScene, renderIllusion, buildIllusionFrame, drawIllusionOverlay, walkGround } from './illusion/illusionRender.js';
+import { grass, silhouette, groundShade, borderBands, meadowSun, editGround, groundEdits, buildMeadowScene, buildModelScene, buildPatchScene, buildPairsScene, buildSheetsScene, buildWorldScene, renderIllusion, buildIllusionFrame, drawIllusionOverlay, walkGround } from './illusion/illusionRender.js';
 import { bestBackend } from './gpu/backend.js';
 import { wind } from './illusion/wind.js';
 import { enableFly, updateFly, flyStatus, fly, walk } from './core/flyCamera.js';
@@ -43,19 +43,27 @@ if (illusionAtLoad) {
 groundShade.pixel = !!gpu;
 // The illusion scenes paint their whole background every frame, so on its own their canvas is opaque (alpha: false): the browser
 // then composites it without blending it over the page. Over a GPU canvas it is a transparent overlay.
-const ctx = canvas.getContext('2d', illusionAtLoad && !gpu ? { alpha: false } : undefined);
+// THE FRAME WORKER (2026-12-10, illusion/frameWorker.js), OPT-IN (?worker=1): the model scene's frames built and planned in a
+// worker, this thread only drawing them; the overlay (#game) is then the worker's (an OffscreenCanvas). OFF by default (the user:
+// no input delay, it is for a game): measured while flying, input read -> frame drawn took 10.6 - 14.7 ms (p95 14 - 31) with the
+// worker against 8.2 - 8.4 (p95 11 - 12) here: the messages and thread hand-offs cost more than the build it moves, and at the
+// 30 fps cap this thread has time to spare. For when game logic crowds this thread.
+const worker = params.get('scene') === 'model' && gpu && params.get('worker') === '1' && canvas.transferControlToOffscreen
+  ? new Worker(new URL('./illusion/frameWorker.js', import.meta.url), { type: 'module' }) : null;
+if (worker) { const off = canvas.transferControlToOffscreen(); worker.postMessage({ type: 'init', overlay: off, pixel: true }, [off]); }
+const ctx = worker ? null : canvas.getContext('2d', illusionAtLoad && !gpu ? { alpha: false } : undefined);
 
 // Canvas pixels per CSS pixel. The illusion world's Quality (panel) sets it, 100% unless chosen: the resolution is never lowered
 // on its own (no automatic quality: what to lower when frames are slow is decided elsewhere, never the pixel count).
 let renderScale = 1;
 function resizeCanvas() {
-  canvas.width = Math.max(1, Math.round(window.innerWidth * renderScale));
-  canvas.height = Math.max(1, Math.round(window.innerHeight * renderScale));
+  const w = Math.max(1, Math.round(window.innerWidth * renderScale)), h = Math.max(1, Math.round(window.innerHeight * renderScale));
+  if (!worker) { canvas.width = w; canvas.height = h; }   // (the worker's overlay: sized there)
   canvas.style.width = window.innerWidth + 'px';
   canvas.style.height = window.innerHeight + 'px';
   canvas.style.display = 'block';
   if (gpuCanvas) {
-    gpuCanvas.width = canvas.width; gpuCanvas.height = canvas.height;
+    gpuCanvas.width = w; gpuCanvas.height = h;
     gpuCanvas.style.width = canvas.style.width; gpuCanvas.style.height = canvas.style.height;
   }
 }
@@ -82,7 +90,7 @@ if (illusionScene) {
   else if (sceneName === 'sheets') buildSheetsScene();
   else if (sceneName === 'patch') buildPatchScene();
   else if (modelScene) {   // the rig (300 units tall) at the origin, seen from its front, the eye at its chest's height
-    buildModelScene({ height: 300 });
+    buildModel({ height: 300 });
     camera.target = { x: 0, y: 165, z: 0 }; camera.orbitAngle = 0; camera.height = 0;
     camera.zoom = 1;   // (no magnification: the eye starts closer instead, below, so the fly speed suits the model at once)
   }
@@ -173,7 +181,34 @@ if (meadowScene) { fly.ground = walkGround; walk.on = true; }   // starts walkin
 let pendingDraw = true;
 
 let worldTime = 0, lastStats = null;
+// (the frame worker's requests: one at a time; asked while one is out, the next goes when it comes back (with the state then).
+// A frame is drawn when it arrives; `frameDone` waits for the next one drawn)
+let wBusy = false, wPending = false, wId = 0, wWaiters = [];
+const frameDone = () => new Promise((ok) => wWaiters.push(ok));
+function requestFrame() {
+  if (wBusy) { wPending = true; return; }
+  wBusy = true;
+  const state = { camera: { ...camera }, debug: { ...debug }, strokes: { ...strokes }, skinFill: { ...skinFill }, lighting: { ...lighting }, focus: { ...focus }, light: { ...light }, borderBands: { ...borderBands } };
+  worker.postMessage({ type: 'frame', id: ++wId, w: gpuCanvas.width, h: gpuCanvas.height, opts: { darkMode, time: worldTime }, state });
+}
+if (worker) worker.onmessage = (e) => {
+  const m = e.data;
+  wBusy = false;
+  if (m.type === 'error') console.error('frame worker:', m.message);
+  else if (m.type === 'frame') {
+    const t0 = performance.now();
+    lastStats = gpu.render(m.F, { darkMode });
+    gpuCanvas.style.visibility = 'visible';
+    tracker.work.push(performance.now() - t0);
+    if (tracker.work.length > 30) tracker.work.shift();
+    trackFrame(performance.now());
+  }
+  if (wPending) { wPending = false; requestFrame(); }
+  const ws = wWaiters; wWaiters = []; for (const f of ws) f();
+};
+function buildModel(opts) { if (worker) worker.postMessage({ type: 'model', opts }); else buildModelScene(opts); }
 function drawFrame() {
+  if (worker) { requestFrame(); return; }
   const t0 = performance.now();
   if (illusionScene && gpu && !strokes.on) {
     const F = buildIllusionFrame(canvas, { darkMode, time: worldTime });
@@ -393,7 +428,7 @@ if (illusionScene) {
     for (const j of RIG) for (const T of j.turns || []) {
       row(`${j.name} ${T.name}`, T.range[0], T.range[1], 0, (deg) => {
         (pose[j.name] = pose[j.name] || {})[T.name] = deg;
-        buildModelScene({ height: 300, pose });
+        buildModel({ height: 300, pose });
       }, { scale: 1, sun: false });
     }
   }
@@ -513,9 +548,9 @@ function loop(timestamp) {
       pendingDraw = false;
       if (lastTime0) { frameTimes.push(timestamp - lastTime0); if (frameTimes.length > 30) frameTimes.shift(); }
       lastTime0 = timestamp;
-      drawFrame(); trackFrame(timestamp);
+      drawFrame(); if (!worker) trackFrame(timestamp);
       if (uiDue(timestamp)) { syncAngleUi(); showStats(); }
-    } else if (updateFly(dt) || pendingDraw) { pendingDraw = false; drawFrame(); trackFrame(timestamp); if (uiDue(timestamp)) syncAngleUi(); }
+    } else if (updateFly(dt) || pendingDraw) { pendingDraw = false; drawFrame(); if (!worker) trackFrame(timestamp); if (uiDue(timestamp)) syncAngleUi(); }
   } else if (!paused) {
     const dt = (timestamp - lastTime) / 1000;
     lastTime = timestamp;
@@ -548,6 +583,7 @@ async function warmUp() {
   for (const v of views) {
     camera.position = { ...v.position }; camera.target = { ...v.target };
     drawFrame();
+    if (worker) await frameDone();
     if (gpu) await (gpu.readPixel ? gpu.readPixel() : gpu.sync ? gpu.sync() : null);
   }
   camera.position = pos; camera.target = tgt;
