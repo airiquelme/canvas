@@ -228,6 +228,56 @@ function hullSidesAdaptive(E) {
   for (let m = 1; m <= HULL_COARSE; m++) { const v1 = sup(m * step); walk((m - 1) * step, m * step, v0, v1); v0 = v1; }
   return out;
 }
+// A 3D rational quadratic Bezier { a, x, b, w } (rig.js MIDLINES) at t in [0, 1].
+function bezPoint3({ a, x, b, w }, t) {
+  const u = 1 - t, k0 = u * u, k1 = 2 * u * t * w, k2 = t * t, d = k0 + k1 + k2;
+  return { x: (k0 * a.x + k1 * x.x + k2 * b.x) / d, y: (k0 * a.y + k1 * x.y + k2 * b.y) / d, z: (k0 * a.z + k1 * x.z + k2 * b.z) / d };
+}
+// The COMMON TANGENTS of a screen ellipse E and a chain of curve arcs (each f(t), t in [0, 1], a screen point; a conic arc's image:
+// convex, so n . f(t) has at most one inner maximum): where the largest support of their hull changes between E and the curves,
+// [{ t, p (on E), q (on the curves) }]; none while the curves lie inside E. The curves' support per normal by a golden section on
+// each arc (plus its ends), each change bisected (2026-12-12: the thighs' groin lines to the midline, debug only)
+const CURVE_TAN_STEPS = 360;
+const groinMemo = new WeakMap();   // (per frame job's bends: each opening's straight lines to the midline stretch)
+// The SUPPORT of a chain of convex curve arcs (each f(t), t in [0, 1], a screen point) along the normal (c, s): { h, q, k, u }, its
+// value, point, arc and parameter (a golden section on each arc, plus its ends)
+function curveSupport(fs, c, s) {
+  const G = (Math.sqrt(5) - 1) / 2;
+  let h = -Infinity, q = null, kq = 0, uq = 0, fk = 0;
+  const take = (p, u) => { const v = p.x * c + p.y * s; if (v > h) { h = v; q = p; kq = fk; uq = u; } };
+  for (const f of fs) {
+    take(f(0), 0); take(f(1), 1);
+    let lo = 0, hi = 1, m1 = hi - G * (hi - lo), m2 = lo + G * (hi - lo), p1 = f(m1), p2 = f(m2);
+    for (let k = 0; k < 40; k++) {
+      if (p1.x * c + p1.y * s < p2.x * c + p2.y * s) { lo = m1; m1 = m2; p1 = p2; m2 = lo + G * (hi - lo); p2 = f(m2); }
+      else { hi = m2; m2 = m1; p2 = p1; m1 = hi - G * (hi - lo); p1 = f(m1); }
+    }
+    take(p1, m1);
+    fk++;
+  }
+  return { h, q, k: kq, u: uq };
+}
+function curveTangents(E, fs) {
+  const ca = Math.cos(E.angle), sa = Math.sin(E.angle), a2 = E.a * E.a, b2 = E.b * E.b;
+  const P = a2 * ca * ca + b2 * sa * sa, Q = (a2 - b2) * ca * sa, R = a2 * sa * sa + b2 * ca * ca;
+  const hE = (c, s) => E.center.x * c + E.center.y * s + Math.sqrt(Math.max(0, P * c * c + 2 * Q * c * s + R * s * s));
+  const hC = (c, s) => curveSupport(fs, c, s);
+  const d = (th) => { const c = Math.cos(th), s = Math.sin(th); return hE(c, s) - hC(c, s).h; };
+  const out = [], step = (2 * Math.PI) / CURVE_TAN_STEPS;
+  let t0 = 0, d0 = d(0);
+  for (let m = 1; m <= CURVE_TAN_STEPS; m++) {
+    const t1 = m * step, d1 = d(t1);
+    if ((d0 >= 0) !== (d1 >= 0)) {
+      let lo = t0, hi = t1;
+      for (let k = 0; k < 50; k++) { const mid = (lo + hi) / 2; if ((d(mid) >= 0) === (d0 >= 0)) lo = mid; else hi = mid; }
+      const t = (lo + hi) / 2;
+      const H = hC(Math.cos(t), Math.sin(t));
+      out.push({ t, p: ellipsePoint(E, t), q: H.q, k: H.k, u: H.u });
+    }
+    t0 = t1; d0 = d1;
+  }
+  return out;
+}
 // How much an outline side (a hullSides edge: the line p q, its outward screen normal at angle t) faces the camera-space direction
 // W: the cosine between W and the side's surface normal, the normal of the plane through the eye holding that line (the plane
 // tangent to the solid along it), turned outward. Needs `outlineProj` (the frame's persp: { s, cx, cy }).
@@ -2283,14 +2333,22 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       else if (realDepthOf(g.center) + g.radius > NEAR) circleRuns(g.center, g.radius, g.u, g.v);
     }
     if (debug.on && !job.only) for (const b of r.balls || []) if (!b.point && !(partMargin(b, false, camPos, realF) >= CHART_IMG && (dbgBalls[b.name] = (() => { const e = ellipsoidImage(real.projector, b.center, b.axes || [[X, b.radius], [Y, b.radius], [Z, b.radius]]); return e && { center: { x: e.x, y: e.y }, a: e.a, b: e.b, angle: e.angle }; })())) && realDepthOf(b.center) + b.radius > NEAR) {
-      const ex = camPos.x - b.center.x, ey = camPos.y - b.center.y, ez = camPos.z - b.center.z, d = Math.hypot(ex, ey, ez);
-      if (d <= b.radius * 1.000001) continue;   // (the eye inside the ball)
-      const n = { x: ex / d, y: ey / d, z: ez / d }, k = (b.radius * b.radius) / d;
-      const a0 = Math.abs(n.x) < 0.9 ? { x: 1, y: 0, z: 0 } : { x: 0, y: 1, z: 0 };
-      let u = { x: a0.y * n.z - a0.z * n.y, y: a0.z * n.x - a0.x * n.z, z: a0.x * n.y - a0.y * n.x };
-      const ul = Math.hypot(u.x, u.y, u.z); u = { x: u.x / ul, y: u.y / ul, z: u.z / ul };
-      const v = { x: n.y * u.z - n.z * u.y, y: n.z * u.x - n.x * u.z, z: n.x * u.y - n.y * u.x };
-      circleRuns({ x: b.center.x + n.x * k, y: b.center.y + n.y * k, z: b.center.z + n.z * k }, Math.sqrt(b.radius * b.radius - k * k), u, v);
+      // (the ball's CONTOUR GENERATOR, where the eye's rays touch it: a planar circle (an ellipse for an ellipsoid ball, `axes`
+      // [[unit, semi-axis] x 3]: in its axes' frame scaled to the unit sphere, the eye's tangent circle, mapped back). 2026-12-12: an
+      // ellipsoid (the cheeks) was drawn as the SPHERE of its `radius` here, so its outline jumped in size and shape whenever turning
+      // the camera moved it across CHART_IMG (pos -20, 182, 20, yaw 296, pitch -30))
+      const AX = b.axes || [[X, b.radius], [Y, b.radius], [Z, b.radius]];
+      const dx = camPos.x - b.center.x, dy = camPos.y - b.center.y, dz = camPos.z - b.center.z;
+      const e = AX.map(([w, s]) => (w.x * dx + w.y * dy + w.z * dz) / s), d = Math.hypot(e[0], e[1], e[2]);
+      if (d <= 1.000001) continue;   // (the eye inside the ball)
+      const n = [e[0] / d, e[1] / d, e[2] / d], k = 1 / d, rr = Math.sqrt(1 - k * k);
+      const a0 = Math.abs(n[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+      let u = [a0[1] * n[2] - a0[2] * n[1], a0[2] * n[0] - a0[0] * n[2], a0[0] * n[1] - a0[1] * n[0]];
+      const ul = Math.hypot(u[0], u[1], u[2]); u = u.map((q) => q / ul);
+      const v = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]];
+      const toW = (p, s0) => { let x = 0, y = 0, z = 0; AX.forEach(([w, s], i) => { x += w.x * s * p[i] * s0; y += w.y * s * p[i] * s0; z += w.z * s * p[i] * s0; }); return { x, y, z }; };
+      const cc = toW(n, k);
+      circleRuns({ x: b.center.x + cc.x, y: b.center.y + cc.y, z: b.center.z + cc.z }, 1, toW(u, rr), toW(v, rr));
     }
     // (a part's image; none while it reaches the eye's plane: its object is then built on a chart, CHARTS)
     const imOf = (n) => ims[n] || ringIms[n] || null;
@@ -3128,7 +3186,116 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       const own = r.solidOwner && r.solidOwner[S.name], ownSolid = own && own.startsWith('solid:');
       if (job.only ? (job.only.solid ? job.only.solid !== S.name : ownSolid) : ownSolid && job.skip.has(own)) continue;
       if (S.sides) {   // (its named pairs: the side of their own outline facing `away`)
-        for (const { a, b, away, cross, both, bend, round, outside, toward, proxy, innerBend, hull } of S.sides) {
+        for (const { a, b, away, cross, both, bend, round, outside, toward, proxy, innerBend, hull, curve } of S.sides) {
+          if (curve) {   // (2026-12-12, debug lines: an image joined to the MIDLINE's arcs (rig.js MIDLINES, `curve` their names): both
+            // common tangents of the image and the arcs' images, as a pair's `both`; none while any arc reaches the eye's plane)
+            if (!debug.on || (job.only && !job.names.has(a))) continue;
+            const A = imOf(a), Ms = curve.map((n) => (r.midCurves || []).find((M) => M.name === n));
+            if (!A || Ms.some((M) => !M || depthOf(M.a) <= NEAR || depthOf(M.x) <= NEAR || depthOf(M.b) <= NEAR)) continue;
+            // (BENT as any `bend` side (2026-12-12, the user: one bend only, and the bend chooses where it meets, as the thighs' and
+            // calves' sides do: bentSide): from the straight common tangent (normal angle E.t) each end turned round its own outline
+            // by `bend` degrees: the opening's end to the normal E.t + e on its ellipse, the midline's to E.t - e on the stretch:
+            // its SUPPORT point along that normal (the stretch is convex: inside it the point slides along the midline, tangent to
+            // it; at its end (pubis, cleft) a corner, where the end stays and arrives at the turned angle, until the turn reaches
+            // the stretch's own tangents). One conic arc (weight `round`) tangent to both ends; the straight line when their tangents
+            // do not meet ahead of both; the turn cut on a short line as bentSide's. (Before, 2026-12-12: the straight line's own
+            // ends kept and only the arrival turned (along the side axis, then the midline): S-curves, the start not matching)
+            const Fs = Ms.map((M) => (u) => projectPoint(bezPoint3(M, u)));
+            const bd = ((bend || 0) * Math.PI) / 180, last = Fs.length - 1;
+            // (each opening's straight lines to the stretch, per frame job: the other side's, for the shared end below)
+            const memo = groinMemo.get(bends) || new Map(); groinMemo.set(bends, memo);
+            const tansOf = (n) => { if (!memo.has(n)) { const I = imOf(n); memo.set(n, I ? curveTangents(I, Fs) : []); } return memo.get(n); };
+            const endOf = (E) => (E.k === 0 && E.u <= 1e-6 ? 0 : E.k === last && E.u >= 1 - 1e-6 ? 1 : -1);
+            const endDir = (end) => {   // (the midline at the stretch's end, pointing back into the stretch)
+              const fe = Fs[end ? last : 0], p0 = fe(end ? 1 - 1e-4 : 0), p1 = fe(end ? 1 : 1e-4), dl = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+              return dl > 1e-12 ? (end ? { x: (p0.x - p1.x) / dl, y: (p0.y - p1.y) / dl } : { x: (p1.x - p0.x) / dl, y: (p1.y - p0.y) / dl }) : null;
+            };
+            const angTo = (E, m) => { const dx = E.p.x - E.q.x, dy = E.p.y - E.q.y, l = Math.hypot(dx, dy) || 1; return (Math.acos(Math.min(1, Math.abs((dx * m.x + dy * m.y) / l))) * 180) / Math.PI; };
+            const other = a.endsWith('L') ? a.slice(0, -1) + 'R' : a.endsWith('R') ? a.slice(0, -1) + 'L' : null;
+            for (const E of curveTangents(A, Fs)) {
+              const P0 = E.p, Q0 = E.q, ux = Q0.x - P0.x, uy = Q0.y - P0.y, L = Math.hypot(ux, uy);
+              if (!(L > 1e-9)) continue;
+              const n = { x: Math.cos(E.t), y: Math.sin(E.t) }, rr = Math.max(Math.hypot(P0.x - A.center.x, P0.y - A.center.y), 1e-9);
+              const e = Math.sign(bd) * Math.min(Math.abs(bd), Math.asin(Math.min(1, (0.25 * L) / rr)));
+              const sg = -n.y * ux + n.x * uy >= 0 ? 1 : -1, tA = E.t + sg * e, tB = E.t - sg * e;
+              let pts = null;
+              if (e !== 0) {
+                // (the turn walked in steps, the support followed, stopped (bisected exactly) where it would break either rule: the
+                // stretch is an OPEN arc, its hull's edge across its mouth (pubis to cleft), so a support that leaps to the other end
+                // crossed that edge (the end stays at the corner it reached); and, as bentSide's short-line cut, the end moved by no
+                // more than a quarter of the line's length (a midline long and flat on screen slid its end past the start, the
+                // tangents meeting behind it). Its arrival is square to the normal it stopped at)
+                const pos = (H) => H.k + H.u, sup = (th) => curveSupport(Fs, Math.cos(th), Math.sin(th));
+                const ok = (H, sPrev) => Math.abs(pos(H) - sPrev) <= 0.5 && Math.hypot(H.q.x - Q0.x, H.q.y - Q0.y) <= 0.25 * L;
+                let PB = Q0, thB = E.t, sPrev = E.k + E.u, Hb = { k: E.k, u: E.u };
+                for (let m = 1; m <= 16; m++) {
+                  const th = E.t - (sg * e * m) / 16, H = sup(th);
+                  if (ok(H, sPrev)) { PB = H.q; thB = th; sPrev = pos(H); Hb = H; continue; }
+                  let lo = thB, hi = th;
+                  for (let k = 0; k < 30; k++) { const mid = (lo + hi) / 2, Hm = sup(mid); if (ok(Hm, sPrev)) { lo = mid; PB = Hm.q; Hb = Hm; } else hi = mid; }
+                  thB = lo;
+                  break;
+                }
+                // (the opening's end the same way: no more than a quarter of the line from its tangent point (an opening seen nearly
+                // edge-on, a thin ellipse, slid its end 150 px for the 15 degrees: the radius cut above assumes a circle))
+                let thA = tA;
+                if (Math.hypot(ellipsePoint(A, tA).x - P0.x, ellipsePoint(A, tA).y - P0.y) > 0.25 * L) {
+                  let lo = E.t, hi = tA;
+                  for (let k = 0; k < 30; k++) { const mid = (lo + hi) / 2, p = ellipsePoint(A, mid); if (Math.hypot(p.x - P0.x, p.y - P0.y) <= 0.25 * L) lo = mid; else hi = mid; }
+                  thA = lo;
+                }
+                const tn = (th, sgn) => { let d = { x: -Math.sin(th), y: Math.cos(th) }; if ((d.x * ux + d.y * uy) * sgn < 0) d = { x: -d.x, y: -d.y }; return d; };
+                // (AT THE STRETCH'S END (pubis, cleft; 2026-12-12, the user: pos 27, 162, 31, yaw 221, pitch -5, the line went for the
+                // cleft's point and crossed the midline): the midline runs on there into the belly / back, so the end arrives along
+                // the midline itself, the line carrying on along it past the end into the belly / back arc (joined tangent): its
+                // handle back into the stretch. (Out of the stretch instead, half the views had no arc.) Where the start's tangent and
+                // that direction do not meet ahead of both, the plain bent arc (arriving at the turned angle); else the straight line)
+                const endAt = endOf(Hb);
+                let dB = tn(thB, -1);
+                // (BOTH SIDES AT THE SAME END (2026-12-12, the user: pos 31, 190, 4, yaw 188, pitch -50, from above both legs' lines
+                // at the pubis and at the cleft, each merging: a cusp): the arrival turned from merging toward the pair's SHARED
+                // DIRECTION by w = min(1, alpha / 30) x min(1, beta / 30), alpha / beta this and the other side's straight lines' angles
+                // to the midline there: the outer bisector of the two lines' V at the end (this line's direction from the end minus the
+                // other's), outside both lines and the same for both: one smooth curve through the end, bent outward from either side
+                // (2026-12-12, square to the midline first: a slanted midline put it inside one side's line, that side went straight).
+                // A lone line (beta 0) merges; alpha 0 is the straight tangent)
+                const m = endAt >= 0 ? endDir(endAt) : null;
+                let ga = 0;
+                if (m) {
+                  let be = 0;
+                  let Ho = null;
+                  if (other) for (const H of tansOf(other)) if (endOf(H) === endAt && angTo(H, m) > be) { be = angTo(H, m); Ho = H; }
+                  const cl = (x) => Math.max(0, Math.min(1, x));
+                  ga = cl(angTo(E, m) / 30) * cl(be / 30);
+                  dB = m;
+                  if (Ho) {
+                    const un = (v) => { const l = Math.hypot(v.x, v.y) || 1; return { x: v.x / l, y: v.y / l }; };
+                    const uS = un({ x: P0.x - Q0.x, y: P0.y - Q0.y }), uO = un({ x: Ho.p.x - Ho.q.x, y: Ho.p.y - Ho.q.y });
+                    const bx = uS.x - uO.x, by = uS.y - uO.y, bl = Math.hypot(bx, by);
+                    if (bl > 1e-9) { const vx = (1 - ga) * m.x + (ga * bx) / bl, vy = (1 - ga) * m.y + (ga * by) / bl, vl = Math.hypot(vx, vy); if (vl > 1e-9) dB = { x: vx / vl, y: vy / vl }; }
+                  }
+                }
+                const arc = (th, d) => {   // (the conic from the opening's end at normal th to PB, arriving along d; null if none)
+                  const P = ellipsePoint(A, th), dA = tn(th, 1), wx = PB.x - P.x, wy = PB.y - P.y;
+                  const den = dA.x * d.y - dA.y * d.x, s = (wx * d.y - wy * d.x) / den, q = (wx * dA.y - wy * dA.x) / den;
+                  return Math.abs(den) > 1e-12 && s > 0 && q > 0 ? conicPath(P, { x: P.x + s * dA.x, y: P.y + s * dA.y }, PB, round || 0.7) : null;
+                };
+                pts = arc(thA, dB);
+                // (a crossing arrival that does not fit (it points along the line itself: seen from above, both legs' lines level
+                // through the cleft): the start's turn eased back toward the straight tangent until it fits, the arc easing into the
+                // straight line through the end, smooth from both sides; none at all: the straight line to the end)
+                if (!pts && ga > 0) {
+                  let lo = 0, hi = 1, best = null;
+                  for (let k = 0; k < 24; k++) { const mid = (lo + hi) / 2, c = arc(E.t + (thA - E.t) * mid, dB); if (c) { lo = mid; best = c; } else hi = mid; }
+                  pts = best || [{ x: P0.x, y: P0.y }, { x: PB.x, y: PB.y }];
+                }
+                if (!pts && endAt >= 0) pts = arc(thA, tn(thB, -1));   // (a lone line that cannot merge: the plain bent arc)
+              }
+              if (!pts) pts = [{ x: P0.x, y: P0.y }, { x: Q0.x, y: Q0.y }];
+              pts.tag = a + '|' + curve.join('+'); bends.push(pts);
+            }
+            continue;
+          }
           // (DEBUG ONLY: the blue lines; a BENT side shapes the skin: built while its region is needed; the leg's bent sides, which no
           // skin region uses yet, are debug only)
           // (a SEGMENT's `between` pair (rig.js SEGMENTS): built always, its sides bound the segment's fill)
@@ -4391,7 +4558,7 @@ function drawOverlay(ctx, F) {
     // (an ARC point (2026-12-09): its exact arc, ctx.ellipse; never thinned)
     for (let i = 1; i < pts.length; i++) { const q = pts[i]; if (q.arc) { ctx.ellipse(...canvasArc(q.arc)); p = q; continue; } if (q.bez) { traceBez(ctx, pts[i - 1], q.bez, q); p = q; continue; } if (i < pts.length - 1 && !(pts[i + 1] && (pts[i + 1].arc || pts[i + 1].bez)) && (q.x - p.x) ** 2 + (q.y - p.y) ** 2 < st2) continue; ctx.lineTo(q.x, q.y); p = q; }
   };
-  const onView = (e) => { const r = Math.max(e.a, e.b); return !(e.center.x + r < vx0 || e.center.x - r > vx1 || e.center.y + r < vy0 || e.center.y - r > vy1); };
+  const onView = (e) => { if (!e || !e.center) return false; const r = Math.max(e.a, e.b); return !(e.center.x + r < vx0 || e.center.x - r > vx1 || e.center.y + r < vy0 || e.center.y - r > vy1); };
   if (F.skeletons && F.skeletons.length) {   // the figures' skeletons (temporary): red bones, joints as dots, over everything
     if (skinFill.on && !F.skinDrawn) for (const sk of F.skeletons.filter((q) => q.skin && q.skin.length).sort((a, b) => b.depth - a.depth)) drawSkin(ctx, sk);   // (farthest first: the leg's segments)   // (unless the GPU backend drew them: F.skinDrawn)   // (under every line; the Fill button)
     ctx.strokeStyle = ctx.fillStyle = '#ff0000'; ctx.lineWidth = 1.5 / fit; ctx.lineCap = 'round';

@@ -752,6 +752,13 @@ export function createWebGL2(canvas, { preserveDrawingBuffer = false } = {}) {
     st.vertices = sSink.n + cSink.n; st.frame = F.frameNo; st.samples = samples;
     return st;
   }
-  return { name: 'webgl2', gl, render, samples, readPixel: () => { const b = new Uint8Array(4); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, b); return b; } };
+  return { name: 'webgl2', gl, render, samples, readPixel: () => {
+    // (from the DEFAULT framebuffer: the multisampled one left bound after a frame can't be read, GL_INVALID_OPERATION)
+    const prev = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+    const b = new Uint8Array(4); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, b);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, prev);
+    return b;
+  } };
 }
 

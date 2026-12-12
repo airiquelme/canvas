@@ -1489,3 +1489,44 @@ Node harness, see Debugging). What is closed form or cached now:
   coverage-composited rasterizer for AA effects. A refactor should show
   0 differing samples; a change from sampling to closed form should differ only
   within a pixel or two of an edge (check there are no differences in flat areas).
+
+### Cheek arches to the waist (2026-12-12, tried and removed)
+Curved debug lines from each cheek's inner side to a fixed "dimple" point on the waist ring (back + 0.5 x own side), one conic
+arriving tangent to the ring's image. Problems met: the start's tangent pick swapped (by PB's side: 145 px jumps; by the ring's
+turn: wrong side with the eye below the ring's plane; by the turn keeping the cheek inside: ties where the arc straightens);
+ends slid outside the lower torso (cheek's outer border past the cheek - waist straight lines; dimple on the ring's far half,
+visible test (P - c) . (eye - P) > 0, folded onto the near half). The user asked to drop it (fps fell) and start simple: the
+straight inner lines from each cheek to `waistBack` (the midline point on the waist) are back.
+
+### Groin lines arrive along the midline's image (2026-12-12)
+The thighs' groin lines (common tangents of the leg opening's image and the MIDLINE_LEGS stretch) arrived along the 3D side
+axis's image (a bowl / arch, both sides tangent to each other) and so met the midline at an angle (user, pos -41, 144, 12,
+yaw 348, pitch 6: two lines touched the stretch's ENDS, pubis and cleft, at 55 and 78 degrees). Now the end handle is the
+midline image's tangent there: straight where the line touches the stretch inside, bent into the midline at its ends.
+Then (same day, user, pos 29, 188, 1, yaw 541, pitch -61, from above): all four lines touched the stretch's ENDS, both sides at
+the pubis and both at the cleft, meeting in sharp Vs. Rule now at an end: merge into the midline (handle along it) for a lone
+line; turned toward crossing the midline square when the other side's line meets the same end (gamma = 90 x min(1, a/30) x
+min(1, b/30), a / b the two lines' angles to the midline), so the pair makes one smooth line; a lone line past 75 degrees also
+turns to crossing (merging would flip at 90).
+Then (same day, user: mostly straight, the curved ones S-shaped and off their outlines; "as the thighs and calves do"): the
+groin lines are BENT SIDES (rig.js GROIN_BEND 15, GROIN_ROUND 0.7), bentSide's rule with the midline stretch as the second
+outline: each end turned round its own outline by the bend from the straight common tangent, the midline's end at the stretch's
+SUPPORT for the turned normal (`curveSupport`; a corner at pubis / cleft holds it), one conic arc. Two cuts were needed: the
+stretch is an OPEN arc (its hull's edge across the mouth, pubis to cleft: a support leaping to the other end stops the turn at
+the corner), and each end moves at most a quarter of the line's length (a flat midline on screen and an edge-on opening, a thin
+ellipse, slid the ends past each other: tangents met behind; bentSide's radius cut assumes a circle). Orbit sweep: straight
+fallbacks 1% (were 75%); worst end jumps 170-200 px, the straight common tangents' own (pubis <-> cleft swap), not new.
+Then (same day, user, pos 27, 162, 31, yaw 221, pitch -5): a line went for the cleft's point (the stretch's end, a corner of the
+two-arc stretch) and crossed the midline, which runs on there into midBack (and midBelly at the pubis). At a stretch end the
+arc now arrives along the midline, carrying on past the end into the neighbor arc (handle back into the stretch; the other
+way, out of it, half the views had no arc). Where that does not fit one arc (about 6% of orbit views at hip height) the plain
+bent arc (turned angle, may cross); straight fallbacks stay under 1%.
+Then (user, pos 31, 190, 4, yaw 188, pitch -50, from above): both legs' lines met at the pubis and at the cleft, each merging
+into the midline: a cusp. At a shared end the arrival turns from merging toward crossing the midline square, gamma = 90 x
+min(1, alpha/30) x min(1, beta/30) (alpha, beta the two sides' straight lines' angles to the midline there). Where the
+crossing direction lies along the line itself (no arc fits) the start's turn eases back toward the straight tangent (bisected)
+until it fits, down to the straight line through the end: smooth from both sides. Those straight pairs are 4-12% of orbit views.
+Then (user, pos 62, 254, -4, yaw 179, pitch -54: "still bending the other direction"): GROIN_BEND made NEGATIVE (-15, outward,
+as HIP_BEND): inward bowed both sides of the pubis V toward each other, sharpening it. And the shared end's crossing direction
+is now the pair's OUTER BISECTOR (this line's direction from the end minus the other's), not square to the midline: a slanted
+midline put the square direction inside one side's line and that side went straight (lopsided pairs).

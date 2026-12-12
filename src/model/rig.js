@@ -18,7 +18,24 @@ const CHEEK_SHARE = 0.45;
 // The FRONT: from the waist's front middle, leaving straight down (the belly), to the crotch, arriving level (the turn under):
 // the quarter ellipse centered at (0, 0.595, 0), semi-axes 0.053 forward and 0.1075 down; halfway down 4.6 cm in front of the
 // center, where the core's own front (the hull of the waist and the openings) is about 4.6 cm too
-const MIDLINES = [{ name: 'midFront', from: 'waistFront', to: 'crotch', via: [0, 0.4875, 0.053], weight: Math.SQRT1_2 }];
+// (2026-12-12, the user: the WHOLE midline, anatomically (elliptical approximations): the torso's sagittal profile from the waist's
+// front middle round under the crotch up to the waist's back middle, four arcs joined TANGENT (each `via` on both neighbors' end
+// tangents), all turning the same way (a convex profile):
+// - BELLY: the waist's front straight down (the lower belly), curving in to the PUBIS (its front, 0.51 up, 0.046 forward: about
+//   level with the leg openings' front points), arriving down and back (slope 2 : 1);
+// - UNDER: on from the pubis (the same slope) round under the genitals to the CROTCH (the perineum, 0.4825 up: level with the leg
+//   openings' inner ends, 1.7 cm off the midline each; 0.005 back), arriving level, going back;
+// - SEAT: on back from the crotch, rising into the CLEFT's foot (the anus' level, 0.51 up, 4.5 cm back), arriving up and back
+//   (slope 1 : 0.3);
+// - BACK: up the gluteal cleft to the waist's back middle, arriving straight up; at the cheeks' contact height (0.543) about 5 cm
+//   back, where the two cheeks touch (the cleft's floor)
+// The thighs' groin lines end on UNDER + SEAT (MIDLINE_LEGS: the stretch between the legs; SOLIDS `core`)
+const MIDLINES = [
+  { name: 'midBelly', from: 'waistFront', to: 'pubis', via: [0, 0.524, 0.053], weight: 0.7 },
+  { name: 'midUnder', from: 'pubis', to: 'crotch', via: [0, 0.4825, 0.03225], weight: 0.7 },
+  { name: 'midSeat', from: 'crotch', to: 'cleft', via: [0, 0.4825, -0.03675], weight: 0.7 },
+  { name: 'midBack', from: 'cleft', to: 'waistBack', via: [0, 0.55, -0.057], weight: 0.7 }];
+const MIDLINE_LEGS = ['midUnder', 'midSeat'];
 // the CHEEKS' ANGLE seen from above (2026-12-09, the user: not aligned): each ellipsoid turned about the vertical so its back faces
 // back and OUTWARD by this many degrees (they splay); its center placed so its inner extent is on the midline (the two touch at one
 // point whatever the angle)
@@ -79,7 +96,11 @@ export const RIG = [
   // 3.5 mm apart, the pick between them jumping with the camera (the front midline))
   { name: 'waistFront', parent: 'pelvis', at: [0, 0.595, 0.053], point: true, landmark: true },
   { name: 'waistBack', parent: 'pelvis', at: [0, 0.595, -0.057], point: true, landmark: true },
-  { name: 'crotch', parent: 'pelvis', at: [0, 0.4875, 0], point: true, landmark: true },
+  // (2026-12-12: the midline's knots (MIDLINES): the PUBIS, the CROTCH (the perineum, lowered 0.4875 -> 0.4825 and 0.005 back:
+  // level with the leg openings' inner ends) and the CLEFT's foot)
+  { name: 'pubis', parent: 'pelvis', at: [0, 0.51, 0.046], point: true, landmark: true },
+  { name: 'crotch', parent: 'pelvis', at: [0, 0.4825, -0.005], point: true, landmark: true },
+  { name: 'cleft', parent: 'pelvis', at: [0, 0.51, -0.045], point: true, landmark: true },
   // THE LEG (2026-12-02, STYLIZED, debug lines only so far: the user, a detailed knee and two-headed calf were too complex). The
   // KNEE keeps its PLACEHOLDER ball (about 10 cm across) and BENDS: its FLEX (+ bends it, the shin swinging back; 5 degrees of
   // hyperextension) about the side-to-side axis through its center; everything under it (the calf, the ankle, the foot) turns with
@@ -224,7 +245,9 @@ export const RINGS = [
 // ellipse arc), tangent to both circles and inside the triangle. 0 degrees: the straight line. A NEGATIVE bend curves it OUTWARD
 // (the ends turned away from each other: a swell; the knee to the calf).
 const LUMP_BEND = 20, LUMP_ROUND = 0.7, CALF_BEND = 20, KNEE_CALF_BEND = -20, THIGH_BEND = -10;
+
 const HIP_BEND = -10, CORE_HULL = ['waist', 'legOpeningL', 'legOpeningR'];
+const GROIN_BEND = -15, GROIN_ROUND = 0.7;   // (the groin lines to the midline: a `bend` side, NEGATIVE: bent outward, a bowl from above, an arch from below (inward sharpened the V at the pubis); degrees, tune by eye)
 // SOLIDS (debug: their sides, blue): each the convex HULL of some joints' balls and rings.
 // - without `sides`: every edge of its OUTLINE on screen (the hull of its parts' images: the image of a convex hull is the hull of
 //   the images), wherever two parts are neighbors on it;
@@ -272,7 +295,12 @@ export const SOLIDS = [
     // midline, which ends at the crotch): the X's crossing is a screen construction and drifted off the midline's end away from
     // the front. Each opening's two tangents from the crotch point (the pair's both sides: a point and an ellipse): from the
     // front exactly the X's four half-lines (the crotch was placed at its crossing), from any view meeting at the midline's end)
-    { a: 'legOpeningL', b: 'crotch', both: true }, { a: 'legOpeningR', b: 'crotch', both: true }] },
+    // (2026-12-12, the user: the lines MEET THE MIDLINE instead of crossing at one crotch point: per side both common tangents of
+    // the opening's image and the midline's stretch between the legs (MIDLINE_LEGS, its image: `curve`): from the front the groin
+    // V meets it at the pubis, the notch below at the crotch, the two sides' lines touching it from either side, never crossing;
+    // from the side the groin's front and the gluteal fold's bottom; none while the stretch lies inside the opening's image)
+    { a: 'legOpeningL', curve: MIDLINE_LEGS, both: true, bend: GROIN_BEND, round: GROIN_ROUND },
+    { a: 'legOpeningR', curve: MIDLINE_LEGS, both: true, bend: GROIN_BEND, round: GROIN_ROUND }] },
   // the CHEEKS' LINES (2026-12-09, debug lines; the user: the cheek ellipsoids are TARGETS for blue lines, not 3D halves): per side
   // the cheek joined to the WAIST (its outer side: the back's line into the hip; its inner side: up the crack toward the waist's
   // back, the upper V) and to its LEG OPENING (the bottom toward the thigh: the gluteal fold, the lower V); both sides of each pair
@@ -281,6 +309,8 @@ export const SOLIDS = [
   // midline: the upper V)
   // (then BOTH SIDES of each (the user): one side picked by where the other cheek lay on screen flickered as the pick swapped;
   // the fills will cover whichever side is hidden)
+  // (2026-12-12, the user: the cheek's top as a curved arch to the waist, kept inside the lower torso: tried, removed for
+  // speed and to start simple again: the straight inner lines to the waist's back middle; NOTES)
   { name: 'cheeks', balls: ['cheekL', 'cheekR', 'waistBack'], rings: ['waist', 'legOpeningL', 'legOpeningR'], sides: [
     { a: 'waist', b: 'cheekL', both: true }, { a: 'waist', b: 'cheekR', both: true },
     { a: 'waistBack', b: 'cheekL', both: true }, { a: 'waistBack', b: 'cheekR', both: true },
@@ -933,7 +963,8 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
     return { x: wx / l, y: wy / l, z: wz / l };
   };
   for (const S of solids) for (const k of S.mirror ? ['L', 'R'] : ['']) {
-    const sides = S.sides ? S.sides.map(({ a, b, away, cross, both, bend, round, outside, toward, proxy, innerBend, hull }) => {
+    const sides = S.sides ? S.sides.map(({ a, b, away, cross, both, bend, round, outside, toward, proxy, innerBend, hull, curve }) => {
+      if (curve) return { a: a + k, curve, bend, round };   // (the midline's arcs: not mirrored)
       if (hull) return { a: a + k, b: b + k, hull: hull.map((n) => n + k), bend, round };
       if (cross || both) return { a: a + k, b: b + k, cross, both, bend, round, proxy, innerBend };
       if (outside || toward) return { a: a + k, b: b + k, outside: (outside || toward) + k, toward: !!toward, bend, round };
