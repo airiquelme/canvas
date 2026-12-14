@@ -397,6 +397,8 @@ if (lightBtn) {   // the illusion scenes: the stylized sun (light.js); the other
   });
 }
 
+// (the model's pose from the turn sliders, { joint: { turn: degrees } }: also shown in the bottom bar, syncAngleUi)
+const modelPose = {};
 // The sun (illusion scenes): direction and height above the horizon. The meadow redoes its shade when a slider is let go (its
 // shade field, about 40 ms, with per-pixel ground shade; else a whole rebuild); the other scenes follow while dragging.
 if (illusionScene) {
@@ -424,7 +426,7 @@ if (illusionScene) {
     row('Wind', 0, 200, Math.round(wind.strength * 100), (k) => { wind.strength = k; }, { unit: '%', scale: 0.01, sun: false });
   }
   if (modelScene) {   // the rig's TURNS (rig.js), within their anatomical ranges: the ankle's flex (+ toes down) and tilt (+ inversion)
-    const pose = {};
+    const pose = modelPose;
     for (const j of RIG) for (const T of j.turns || []) {
       row(`${j.name} ${T.name}`, T.range[0], T.range[1], 0, (deg) => {
         (pose[j.name] = pose[j.name] || {})[T.name] = deg;
@@ -512,8 +514,15 @@ if (debugBtn) {
 const angleSlider = document.getElementById('angleSlider');
 const angleLabel = document.getElementById('angleLabel');
 const TWO_PI = Math.PI * 2;
+// (the bottom bar, model scene (2026-12-14, the user: everything needed to reproduce a view): the fly camera, the window's size
+// (it sets the framing) and every pose turn that is not 0)
 function syncAngleUi() {
-  if (illusionScene) { if (angleLabel) angleLabel.textContent = flyStatus(); return; }
+  if (illusionScene) {
+    if (!angleLabel) return;
+    const turns = Object.entries(modelPose).flatMap(([j, o]) => Object.entries(o).filter(([, v]) => v).map(([t, v]) => `${j} ${t} ${v}`));
+    angleLabel.textContent = flyStatus() + (modelScene ? `  view ${window.innerWidth}x${window.innerHeight}` + (turns.length ? '  ' + turns.join(', ') : '') : '');
+    return;
+  }
   if (!angleSlider) return;
   const a = ((camera.orbitAngle % TWO_PI) + TWO_PI) % TWO_PI;
   angleSlider.value = a;

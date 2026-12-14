@@ -165,7 +165,9 @@ export function updateFly(dt) {
 }
 
 export const flyStatus = () => {
-  const p = camera.position, deg = (r) => (r * 180 / Math.PI).toFixed(0);
+  // (EXACT enough to reproduce a view (2026-12-14, the user): pos to 0.01 unit, angles to 0.1 degree; whole units and degrees were
+  // too coarse close up)
+  const p = camera.position, deg = (r) => (r * 180 / Math.PI).toFixed(1);
   const mode = walk.on ? `walk, 3rd person (${player.height} cubes, Enter: fly)  ` : (fly.ground && fly.ground() ? 'fly (Enter: walk)  ' : '');
-  return `${mode}pos ${p.x.toFixed(0)}, ${p.y.toFixed(0)}, ${p.z.toFixed(0)}  yaw ${deg(fly.yaw)}  pitch ${deg(fly.pitch)}  zoom ${camera.zoom.toFixed(2)}`;
+  return `${mode}pos ${p.x.toFixed(2)}, ${p.y.toFixed(2)}, ${p.z.toFixed(2)}  yaw ${deg(fly.yaw)}  pitch ${deg(fly.pitch)}  zoom ${camera.zoom.toFixed(2)}`;
 };
