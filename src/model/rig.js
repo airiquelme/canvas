@@ -11,14 +11,31 @@
 const KNEE_PIT_SHARE = 0.5;
 // the CHEEK's share of the hip's flex (2026-12-09), and its leg opening's back, hinged on the groin crease (tune by eye)
 const CHEEK_SHARE = 0.45;
+// the LEG OPENING at full hip flex (2026-12-15): its front top just under the waist, where the thigh's top meets the belly (8 cm
+// in front of the hip joint, 6 above on a 1.75 m body: the ring's top then reaches 10 above, under the waist's 11.4), its back near the
+// SITTING BONE (the crease under the buttock is gone in deep flexion; 4 behind, 6.6 below: the ring sags to 10.5 below between it
+// and the groin). [side, up, fwd] body heights; tune by eye
+const OPENING_FULL = { front: [0.052, 0.565, 0.046], back: [0.05, 0.492, -0.023] };
 // the CHEEKS' ANGLE seen from above (2026-12-09, the user: not aligned): each ellipsoid turned about the vertical so its back faces
 // back and OUTWARD by this many degrees (they splay); its center placed so its inner extent is on the midline (the two touch at one
 // point whatever the angle)
 // (2026-12-14, the user: ANATOMICAL height, nothing else changed: fullest point at about the hip joint's height or just below
 // (0.52), the gluteal fold at about 0.47 (the crotch's level); was center 0.543, up 0.042, fold 0.501. It now reaches past
 // the leg opening's plane (NOTES))
-const CHEEK_YAW = 15, CHEEK_AXES = [0.045, 0.05, 0.035];
+// (2026-12-15, the user: a LOWER cheek, NOT attached to its leg opening: the blue lines (waist -> cheek, cheek -> leg opening)
+// complete the buttock's profile; its side-to-side width kept (6.5 cm a side) so the two sit close and the lines have something
+// to attach to from the side. Standing: semi-axes 6.5 / 5.1 / 2.6 cm (side, up, fwd), center 11 behind the hip joint and 6.2
+// below (raised 1.2 cm from where the ring-attached version put it, to stay off the leg opening's plane), rearmost 14 behind;
+// its inner edge on the midline (CHEEK_SIDE))
+const CHEEK_YAW = 15, CHEEK_AXES = [0.037, 0.036, 0.016];
 const CHEEK_SIDE = Math.hypot(Math.cos((CHEEK_YAW * Math.PI) / 180) * CHEEK_AXES[0], Math.sin((CHEEK_YAW * Math.PI) / 180) * CHEEK_AXES[2]);
+// the CHEEK at full hip flex (2026-12-15): center 8.6 cm behind the hip joint and 2.7 below, tilted 33 deg with the flex (the
+// gluteus maximus spans the fixed pelvis to the femur: it turns only partly), semi-axes 6.5 / 6.3 / 4.0 cm, its inner edge on
+// the midline. The cheek moves from rest toward it by the leg opening's smoothstep (placeRig `full` on a joint). Body heights;
+// tune by eye
+const CHEEK_FULL = { joint: 'hip', turn: 'flex', at: [0.0364, 0.5145, -0.0489], tiltRest: 12, tilt: 33, axes: [0.037, 0.0362, 0.0226] };
+// (`rearRest` / `rear`: the back's rearmost point behind the hip joint standing (14 cm on a 1.75 m body) and at full flex (13.5);
+// at 120 the cheek comes out 5.7 / 7.6 / 3.2 cm, center 8.4 behind / 1.1 below, top 5.6 above. Tune by eye)
 // The body's BUILD (customization, placeRig's `build`): each key scales the named joints' ball radii, clamped to its range;
 // 1 is the average. `thigh`: the hip's ball, which sets the thigh's top (its border ring, on the cone to the knee, and the back
 // ring grown from it)
@@ -63,7 +80,7 @@ export const RIG = [
   // turns about the hip's axis by that fraction of the flex, its axes with it (placeRig's `frames`): standing it stands out behind
   // the thigh (the gluteal fold a crease); toward sitting it rolls down under the hip onto the thigh's back line. Its leg opening's
   // back follows by the same share (RINGS `legOpening` `follow`), so it stays above the opening's plane)
-  { name: 'cheek', parent: 'hip', at: [CHEEK_SIDE, 0.52, -0.045], r: 0.045, axes: CHEEK_AXES, yaw: CHEEK_YAW, share: CHEEK_SHARE, landmark: true, mirror: true },
+  { name: 'cheek', parent: 'hip', at: [CHEEK_SIDE, 0.508, -0.062], r: 0.045, axes: CHEEK_AXES, yaw: CHEEK_YAW, share: 0, full: CHEEK_FULL, landmark: true, mirror: true },
   // the lower torso's MIDLINE LANDMARKS (2026-12-09, the user: each side its own part, the body's midline plane the border between
   // them): small skin balls on the midline (no bone), TARGETS for each side's lines, so a side's lines end on the midline rather
   // than at a tangent point on the far side of the whole waist ring: the waist ring's front and back middles (inset by their
@@ -209,7 +226,7 @@ export const RINGS = [
   // to its crotch end (at - a), the way that lowers its back: the groin V and the crossed lines stay put (both ends on the hinge),
   // its back swings down with the cheek, so the cheek stays above its plane and the order cheek / thigh stays exact)
   { name: 'legOpening', joint: 'pelvis', ellipse: { at: [0.052, 0.51, -0.005], a: [0.0425, 0.0275, 0], b: [0, 0.045, 0.05], axis: [-0.01, -0.245, 0.006] }, thigh: true, mirror: true,
-    follow: { joint: 'hip', turn: 'flex', share: CHEEK_SHARE } },
+    follow: { joint: 'hip', turn: 'flex', share: CHEEK_SHARE, full: OPENING_FULL } },
 ];
 
 // A side with `bend` (degrees) is drawn CURVED INWARD instead of straight (like the toes' webbing): on screen, its two ends
@@ -218,6 +235,11 @@ export const RINGS = [
 // ellipse arc), tangent to both circles and inside the triangle. 0 degrees: the straight line. A NEGATIVE bend curves it OUTWARD
 // (the ends turned away from each other: a swell; the knee to the calf).
 const LUMP_BEND = 20, LUMP_ROUND = 0.7, CALF_BEND = 20, KNEE_CALF_BEND = -20, THIGH_BEND = -10;
+// the thigh's BACK side (its lower one as the leg rises) curved OUTWARD MORE with the hip's flex (2026-12-15, the user: the thigh
+// looked thin from the side as the hip flexed): its bend goes from THIGH_BEND standing to `bend` at the flex range's top, by
+// smoothstep(flex / 120); `back` is the thigh's back direction (rest -fwd turned with the hip). The renderer blends it in by how
+// much the side faces that direction, as `innerBend`. Tune by eye
+const THIGH_BACK = { joint: 'hip', turn: 'flex', bend: -35 };
 
 const HIP_BEND = -10, CORE_HULL = ['waist', 'legOpeningL', 'legOpeningR'];
 // (the cheek to its leg opening, curved INWARD (2026-12-13, the user: so it meets the thigh's outline smoothly; tune by eye))
@@ -252,7 +274,7 @@ export const SOLIDS = [
   { name: 'thigh', balls: [], rings: ['legOpening', 'kneeAbove'], mirror: true, sides: [
     // (`innerBend` -7: the side facing the other thigh curved LESS (2026-12-04): at -20, and down to -10, the two thighs' inner
     // lines crossed; -7 leaves them about 3 mm apart from the front and back (straight: the rings' 6.6 mm gap)
-    { a: 'legOpening', b: 'kneeAbove', both: true, bend: THIGH_BEND, innerBend: -7, round: LUMP_ROUND, proxy: true }] },
+    { a: 'legOpening', b: 'kneeAbove', both: true, bend: THIGH_BEND, innerBend: -7, round: LUMP_ROUND, proxy: true, back: THIGH_BACK }] },
   // the LOWER TORSO's CORE, FRONT (2026-12-09, debug lines): the hull of the waist and both leg openings, each pair's sides drawn
   // where they are EDGES OF THAT HULL on screen (`hull`), BENT OUTWARD (a bulge): from the front the two hip lines (waist to each
   // opening's outer side, `HIP_BEND`, as the thigh's outer line continues: both tangent to the opening's image, so they meet it
@@ -795,6 +817,23 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
       }
     }
   }
+  // (A JOINT'S SECOND PLACEMENT AT FULL FLEX (`full`, 2026-12-15: the cheek): its center, its frame's tilt about the turn's axis
+  // and its ellipsoid's semi-axes move from rest toward `full`'s by smoothstep(turn / range top), as the leg opening does)
+  const axesOf = {}, fullW = {};
+  for (const j of rig) if (j.full) {
+    const F = j.full, J = rig.find((q) => q.name === F.joint), T = J && (J.turns || []).find((q) => q.name === F.turn);
+    const deg = T ? Math.max(T.range[0], Math.min(T.range[1], (pose[F.joint] && pose[F.joint][F.turn]) || 0)) : 0;
+    // (`tiltRest`: the frame's tilt standing (2026-12-15: the cheek's lower curve tucked forward); a backward turn keeps rest)
+    const t = Math.max(0, Math.min(1, deg / T.range[1])), w = t * t * (3 - 2 * t), mix = (p, q) => p.map((x, i) => x + (q[i] - x) * w);
+    fullW[j.name] = w;
+    local[j.name] = mix(local[j.name], F.at);
+    if (j.axes && F.axes) axesOf[j.name] = mix(j.axes, F.axes);
+    const tl = (F.tiltRest || 0) + ((F.tilt || 0) - (F.tiltRest || 0)) * w;
+    if (frames[j.name] && tl) {
+      const l = Math.hypot(...T.dir), k = T.dir.map((q) => q / l), th = (tl * Math.PI) / 180;
+      frames[j.name] = frames[j.name].map((e) => turnVec(e, k, Math.cos(th), Math.sin(th)));
+    }
+  }
   const joints = {}, bones = [], guides = {};
   for (const j of rig) {
     const copies = j.mirror ? [['L', 1], ['R', -1]] : [['', 1]];
@@ -823,7 +862,21 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
       if (g.follow) {   // (turned about the groin crease (at + b -> at - a) by share x the turn, its back going down)
         const F = g.follow, J = rig.find((q) => q.name === F.joint), T = J && (J.turns || []).find((q) => q.name === F.turn);
         const deg = T ? Math.max(T.range[0], Math.min(T.range[1], (pose[F.joint] && pose[F.joint][F.turn]) || 0)) : 0;
-        if (deg) {
+        if (deg > 0 && F.full) {
+          // (A SECOND PLACEMENT AT FULL FLEX (2026-12-15, the user: the thigh ring moved smoothly from standing to a placement at
+          // the top of the hip's range; it replaces the turn about the groin crease and the top's slide for a forward flex). Each
+          // placement is set by three points: the FRONT TOP (at + b), the BACK (at - b) and the GROIN (at - a, the crotch line's end,
+          // fixed). The front top and the back move from their rest places toward F.full's by a smooth weight of the flex (smoothstep
+          // of flex / range top); then at = (front + back) / 2, b = (front - back) / 2, a = at - groin: any two vectors are conjugate
+          // semi-diameters of one planar ellipse, so every step is an exact ellipse, the rest one at 0. `axis` (the thigh's way
+          // through it) turns by the whole flex, as the thigh does)
+          const G = at.map((q, i) => q - E.a[i]), F0 = at.map((q, i) => q + E.b[i]), B0 = at.map((q, i) => q - E.b[i]);
+          const t = Math.min(1, deg / T.range[1]), w = t * t * (3 - 2 * t), mix = (p, q) => p.map((x, i) => x + (q[i] - x) * w);
+          const Ft = mix(F0, F.full.front), Bt = mix(B0, F.full.back);
+          at = Ft.map((q, i) => (q + Bt[i]) / 2);
+          const th = (deg * Math.PI) / 180, kk = T.dir ? (() => { const l = Math.hypot(...T.dir); return T.dir.map((q) => q / l); })() : [-1, 0, 0];
+          E = { a: at.map((q, i) => q - G[i]), b: Ft.map((q, i) => (q - Bt[i]) / 2), axis: E.axis && turnVec(E.axis, kk, Math.cos(th), Math.sin(th)) };
+        } else if (deg) {   // (a backward flex, or a ring without `full`: the turn about the groin crease, as before)
           const P1 = at.map((q, i) => q + E.b[i]), P2 = at.map((q, i) => q - E.a[i]), ax = P2.map((q, i) => q - P1[i]), al = Math.hypot(...ax), kk = ax.map((q) => q / al);
           let th = (deg * F.share * Math.PI) / 180;
           // (the sign that lowers the back point at + flex)
@@ -926,7 +979,7 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
     if (j.axes) {   // (an ELLIPSOID: semi-axes along the body's side, up and fwd)
       const O = world([0, 0, 0]);
       const sg = k === 'R' ? -1 : 1;
-      b.axes = frames[j.name].map((e, i) => { const W = world([e[0] * sg, e[1], e[2]]); return [{ x: (W.x - O.x) / height, y: (W.y - O.y) / height, z: (W.z - O.z) / height }, j.axes[i] * height]; });
+      b.axes = frames[j.name].map((e, i) => { const W = world([e[0] * sg, e[1], e[2]]); return [{ x: (W.x - O.x) / height, y: (W.y - O.y) / height, z: (W.z - O.z) / height }, (axesOf[j.name] || j.axes)[i] * height]; });
     }
     balls.push(b);
   }
@@ -949,9 +1002,20 @@ export function placeRig({ height, x = 0, y = 0, z = 0, yaw = 0, rig = RIG, ring
     return { x: wx / l, y: wy / l, z: wz / l };
   };
   for (const S of solids) for (const k of S.mirror ? ['L', 'R'] : ['']) {
-    const sides = S.sides ? S.sides.map(({ a, b, away, cross, both, bend, round, outside, toward, proxy, innerBend, hull }) => {
+    const sides = S.sides ? S.sides.map(({ a, b, away, cross, both, bend, round, outside, toward, proxy, innerBend, hull, back }) => {
       if (hull) return { a: a + k, b: b + k, hull: hull.map((n) => n + k), bend, round };
-      if (cross || both) return { a: a + k, b: b + k, cross, both, bend, round, proxy, innerBend };
+      if (cross || both) {
+        const q = { a: a + k, b: b + k, cross, both, bend, round, proxy, innerBend };
+        const J = back && rig.find((x) => x.name === back.joint), T = J && (J.turns || []).find((x) => x.name === back.turn);
+        if (T) {   // (the BACK side's bend and direction: THIGH_BACK)
+          const deg = Math.max(T.range[0], Math.min(T.range[1], (pose[back.joint] && pose[back.joint][back.turn]) || 0));
+          const t = Math.max(0, Math.min(1, deg / T.range[1])), w = t * t * (3 - 2 * t), l = Math.hypot(...T.dir), kd = T.dir.map((x) => x / l);
+          const th = (deg * Math.PI) / 180, v = turnVec([0, 0, -1], kd, Math.cos(th), Math.sin(th)), W = world(v), O = world([0, 0, 0]);
+          const d = { x: W.x - O.x, y: W.y - O.y, z: W.z - O.z }, dl = Math.hypot(d.x, d.y, d.z);
+          q.backBend = bend + (back.bend - bend) * w; q.back = { x: d.x / dl, y: d.y / dl, z: d.z / dl };
+        }
+        return q;
+      }
       if (outside || toward) return { a: a + k, b: b + k, outside: (outside || toward) + k, toward: !!toward, bend, round };
       return { a: a + k, b: b + k, away: awayOf(away, k), bend, round };
     }) : null;

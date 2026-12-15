@@ -1554,3 +1554,98 @@ Then (2026-12-13, user: the cheek - thigh lines should curve INWARD to meet the 
 - 2026-12-14, OPEN: a wedge of the right THIGH missing at hip flex 76, eye within about 2 cm of its top ring (pos -6.90, 136.00, 37.42, yaw 248.8, pitch -4.7, view 1280x551; also pos 1.51, 147.04, 36.61, yaw 252.5, pitch -25.8). Measured: eye 4-7 cm OUTSIDE the torso's core hull (not inside the body), 1-2 cm off legOpeningR's plane on the torso side; the ring reaches BEHIND the real eye (real depth down to -0.66 / -1.99, NEAR 1), the knee too; built on the rig chart and clipped by chartMap. The ring's image is a sliver whose tips are the two tangent points. With the thigh's sides STRAIGHT (bend 0) there is no wedge; bent (THIGH_BEND -10, innerBend -7) the side's mapped top edge leaves the tip below the straight line (slope 0.11 vs 0.03): the outward bend shows INWARD on screen, the region between it and the ring's edge uncovered (the Debug union outline agrees: the loops themselves). 3 units back along the view: fine. The ring all dashed (user): ringNormal is the thigh tube's normal and the eye lies in the tube's extension past the ring. Cause of the flip not found yet (sideLocal frame / arc mapping across the clip).
 
 - 2026-12-14, LEG OPENINGS AT MOST ONE PLANE (the user: convex parts keep the draw order right; past it the two openings' planes crossed inside the lower torso): placeRig's `follow` turn of each opening (share CHEEK_SHARE of the hip flex, about its groin crease) stops, in closed form, where its normal's sideways part reaches 0: there the mirrored left and right openings lie in ONE plane. Measured (scratchpad ringPlanes.mjs): angle between the planes 51 deg at rest, 27 at flex 30, 3 at 60, 0 from about 63 on (to 120). The cheeks still turn by their share past that.
+
+### Leg openings turn WITH THE THIGH about their top point (2026-12-15)
+The user: the thigh went thin from the side as the hip flexed (forward and back). Cause: the leg opening turned by CHEEK_SHARE (0.45)
+of the flex, capped at one plane (2026-12-14), so at high flex it lay nearly along the thigh; seen from the side it was a thin
+slanted segment (side thickness 6 / 8 / 9 / 9 cm at 0.1 / 0.25 / 0.5 / 0.75 of the thigh, flex 120). A third ring below it was
+rejected by the user (the thigh would still start thin). Now (placeRig `aimTurn`, RINGS `follow: { aim: 'knee' }`): the ring turns
+about the side axis through its own TOP point (highest at rest; the user: it must not dig into the torso) by the angle the line
+from that point to the knee turns (closed form, atan2), so it keeps pointing at the knee. The cheek (`aimWith: 'legOpening'`,
+`share: 0`) turns by the same angle about the same point, keeping its rest relation to the ring. Measured: side thickness
+16 / 17 / 15 / 12 cm at every flex -20..120; the openings' planes keep their rest angle (51 deg) and meet outside the lower torso
+at every flex (grazing from ~100), so the one-plane stop is gone (code removed; CHEEK_SHARE kept unused). Still OPEN: the sharp
+angle between the thigh's outline and the cheek -> opening line at high flex.
+Same day, the user: the cheek turning fully with the opening distorted the back. The cheek now takes CHEEK_AIM_SHARE (0.5, by eye)
+of the opening's turn (`aimShare`), about the same top point.
+Then the user: start with the cheeks NOT MOVING: CHEEK_AIM_SHARE = 0 (the cheek keeps its rest place at every flex).
+REVERTED (same day, the user): the openings' bottoms (the groin, drawn by the crotch line between them) rose with the thighs.
+Back to b72391d (CHEEK_SHARE about the groin crease, one-plane stop). The thin thigh stays OPEN; another way to be found.
+
+### The leg opening's top slides toward the waist (2026-12-15)
+The user: as the hip rises, the thigh ring's top slides toward the waist, as in life. RINGS legOpening `follow.slide` (TOP_SLIDE 0.6)
+`to: 'waist'`: after the groin-crease turn, an affine map lifts the front point P1 straight up by slide x flex/120 x its height below
+the waist center; the groin end P2 stays (planar ellipse kept). Side thickness (cm at 0.1/0.25/0.5/0.75, from the ring center):
+30: 23/21/17/14, 60: 25/23/18/14, 90: 16/20/17/13, 120: 9/11/11/11 (0: 16/16/14/12; before the slide, 120 was
+6/8/9/9 measured from the hip joint). The openings' side normal keeps its rest sign at every flex (no crossing).
+
+### Leg opening: a second placement at full flex, blended (2026-12-15)
+Replaces the forward turn about the groin crease and the top's slide (TOP_SLIDE removed): the ring's FRONT TOP (at + b) and BACK
+(at - b) move from rest toward OPENING_FULL's by smoothstep(flex / 120); the GROIN (at - a) stays; at = mid, b = half the chord,
+a = at - groin (any two vectors are conjugate semi-diameters: an exact ellipse at every step). `axis` turns by the whole flex.
+Backward flex keeps the old turn. Anatomy: at deep flex the crease under the buttock is gone, the ring's back sits near the sitting
+bone; its front top meets the belly under the waist. First values: front [0.052, 0.565, 0.046], back [0.05, 0.492, -0.023]: at 120
+the lowest point 4 behind / 10.5 below the hip (was 5.8 / 16.7, the sharp point), the top 10 above (waist 11.4). The side normal
+keeps its rest sign at every flex (no crossing). Side thickness from the ring center (cm, 0.1/0.25/0.5/0.75): 60: 22/20/17/13,
+90: 17/17/15/12, 120: 10/11/11/10: thin near the root at 120, to be filled by the buttock (proposal: center 7 behind / 2.5 below,
+tilt ~33 deg, up 10 cm, fwd 4.6 cm). Transition from standing to 120 not yet reviewed.
+
+### The cheek: a second placement at full flex, blended (2026-12-15)
+The user: move the buttocks. The cheek no longer turns by CHEEK_SHARE about the hip (`share: 0`; CHEEK_SHARE now only the leg
+opening's backward turn); a joint's `full` (placeRig, before the joints are placed) moves its center, its frame's tilt about the
+turn's axis and its ellipsoid's semi-axes (`axesOf`) from rest toward CHEEK_FULL by the leg opening's smoothstep. CHEEK_FULL:
+center 7 behind / 2.5 below the hip joint, tilt 33 deg, up 10 cm, fwd 4.6 cm (anatomy: the gluteus maximus spans the fixed pelvis
+to the femur, so it turns only partly, stretched and flatter). At 120 the rear outline is rounded, no point. Not yet changed: the
+cheek -> opening line still bends inward (-20); at deep flex the gluteal fold is gone (convex would be anatomical).
+
+### Cheek kept from reaching further past its ring; the thigh's back side bulges with flex (2026-12-15)
+- The user: past ~50 flex the stretched cheek went through the thigh ring (border wacky). CHEEK_FULL `past: 'legOpening'`: the
+  cheek's reach past that ring's plane is held to its rest excess (2.0 cm) by cutting its UP semi-axis (closed form), down to its
+  rest length at most. Measured past the plane (cm): 0: 2.0, 50: 2.7, 90: 3.4, 120: 3.6 (was 3.0 / 4.2 / 4.6): the floor binds, the
+  center and tilt also push it through. Paused there (the user moved on); unresolved.
+- The user: the thigh's LOWER (back) side curves outward more the more the hip flexes. SOLIDS thigh side `back: THIGH_BACK`
+  ({ joint: 'hip', turn: 'flex', bend: -35 }): rig.js outputs `backBend` (THIGH_BEND -> -35 by smoothstep(flex / 120)) and `back`
+  (rest -fwd turned by the flex, world); illusionRender bends the side toward backBend by outlineFacing against `back`'s image,
+  as innerBend does (and the cull bulge counts it). Visible at 120 from the side.
+- Then (the user: make the cheeks smaller, the blue lines finish the buttock): the partial up-axis cut replaced by a UNIFORM SCALE
+  of the cheek ellipsoid about its center, at every flex, so it stays CHEEK_GAP (3 mm) on the torso's side of its leg opening's
+  plane (closed form: scale = (d - gap) / reach). Standing the reach drops 7.9 -> 5.7 cm; at 120 9.5 -> 4.6. -0.3 cm at every flex.
+- OPEN: from slightly above (pos 68.85, 269.28, 59.73, yaw -136.6, pitch -58, flex 120) the thigh still looks thin near the hip:
+  the bulged back side is hidden there; the visible top and outer sides keep THIGH_BEND.
+- Then (the user: too small to give form; instead the cheek's lower end always joined to the back of its thigh ring, the fold for
+  free, the cheek sized and turned to keep the back's silhouette): the uniform shrink replaced. The cheek ellipsoid RESTS ON its
+  leg opening's plane, tangent at the ring's BACK point (center - clearR back), on the torso's side: c = P + s M M^T n / |M^T n|;
+  the scale s puts its rearmost extent along the body's back at the target (CHEEK_FULL rearRest 0.08 standing, rear 0.077 at full
+  flex, blended by the smoothstep). All closed form. CHEEK_AXES is now the SHAPE only, [0.045, 0.06, 0.02] (tall, thin front to
+  back: scanned so it rises to the hip and its inner edges meet on the midline); CHEEK_FULL.axes [0.045, 0.06, 0.025], tilt 33.
+  Result (cm): standing semi 6.1 / 8.1 / 2.7, center 11 behind / 4.7 below, rear 14.0, top 3.4 above; 120: 5.7 / 7.6 / 3.2, center
+  8.4 / 1.1, rear 13.5. Never past the ring (tangent). CHEEK_FULL.at is unused now. At 120 the side view shows a corner where the
+  cheek touches the ring's back (the thigh's lower line leaves along the thigh).
+- Then (the user: from the side the cheek should continue the thigh's lower line at full flex, and standing meet the thigh near
+  90 degrees, not hang): the cheek rests on a CONTACT PLANE through the ring's tangent line at its back point P, turned with the
+  smoothstep from square to the thigh (standing) to the thigh's drawn back line continued past P (full flex: toward the far ring's
+  outermost back point, turned by the side's bend the way the line arrives), touching it at Q = P + delta m; delta and the scale
+  from two linear conditions (rear target; never past the ring's plane). RESULT: almost no visible change. The never-past-the-ring
+  condition binds at every flex: standing the ring's plane is tipped 42 deg (its back low), so a cheek above it still leaves the
+  fold downward (hangs); at full flex the thigh's back line continued past P runs INTO the thigh's side of the ring's plane
+  (continuation . ring normal -0.37 at 120, 0.53 at 60), so continuation and never-past-the-ring cannot both hold (where no push
+  helps, delta 0 and it crosses by 2 mm at 120). The lever is the ring's own tilt at its back (rest ring and OPENING_FULL).
+- Then (the user: a LOWER cheek, its side-to-side width kept (the cheeks close together; the blue lines need it to attach to from
+  the side), the blue lines completing the profile): CHEEK_FULL `width: 0.037` (6.5 cm) holds the side semi-axis after the scale;
+  the up and fwd semi-axes scale. Not linear any more: up to 6 fixed-point steps (side set to width / sc, the closed-form solve
+  again). Shapes CHEEK_AXES [0.045, 0.04, 0.02], CHEEK_FULL.axes [0.045, 0.04, 0.025]. Result (cm, side / up / fwd): standing
+  6.5 / 5.1 / 2.6 (up was 8.8), 50: 6.5 / 6.0 / 3.3, 90: 6.5 / 6.6 / 4.0, 120: 6.5 / 6.3 / 4.0; rear 14.0 -> 13.5 kept. The inner
+  edges cross the midline by up to 1.3 cm (standing ~1.1). Past the ring's plane: 0 standing, 0.4 cm at 120.
+- Then (the user: the cheeks should NO LONGER be attached to the thigh rings; the blue lines complete the illusion): the
+  contact-plane block removed (and `past`, `along`, `rear*`, `width`). The cheek is placed freely by the `full` blend only: rest at
+  [CHEEK_SIDE, 0.494, -0.063] with CHEEK_AXES [0.037, 0.029, 0.0146] (6.5 / 5.1 / 2.6 cm; CHEEK_SIDE puts its inner edge on the
+  midline), CHEEK_FULL at [0.0364, 0.5145, -0.0489], tilt 33, axes [0.037, 0.0362, 0.0226] (6.5 / 6.3 / 4.0 cm): the places the
+  attached version had found, the rest raised 1.2 cm to stay off the leg opening's plane (now 1-3 mm clear at every flex). Rear
+  14.0 standing, 13.5 at 120; inner edges on the midline at every flex.
+- Then (the user: standing from the side the butt looked saggy, old; wanted a healthy young shape): the standing cheek raised and
+  tucked. Anatomy: a young buttock's fullest point is near the greater trochanter's level (a few cm below the hip joint), the
+  lower contour curves up and forward into a short, high fold; the sagging look is the fullest point low with a long flat line
+  above it. Rest at [CHEEK_SIDE, 0.508, -0.062], CHEEK_AXES [0.037, 0.036, 0.016] (6.5 / 6.3 / 2.8 cm), and a standing TILT
+  (`tiltRest` 12 deg, new on `full`: the frame's tilt blends tiltRest -> tilt) turning its lower curve forward. Standing (cm):
+  center 10.8 behind / 3.9 below the hip joint (was 6.2 below), rearmost 14.2, lowest 10.0 below (was 11.3), top 2.4 above.
+  0.9 cm clear of the leg opening's plane standing, 1 mm at 120.

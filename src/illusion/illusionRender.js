@@ -731,7 +731,7 @@ function rigObjects(r) {
     let g = 1;
     for (const S of r.solids || []) for (const q of S.sides || []) {
       if (!(O.names.has(q.a) || O.opt.has(q.a)) || !(O.names.has(q.b) || O.opt.has(q.b))) continue;
-      const turn = q.bend === 'flex' ? FLEX_TURN : Math.max(Math.abs(+q.bend || 0), Math.abs(+q.innerBend || 0)) * Math.PI / 180;
+      const turn = q.bend === 'flex' ? FLEX_TURN : Math.max(Math.abs(+q.bend || 0), Math.abs(+q.innerBend || 0), Math.abs(+q.backBend || 0)) * Math.PI / 180;
       if (turn > 0) g = Math.max(g, 1 + BULGE_K * Math.tan(Math.min(turn, FLEX_TURN)), q.bend === 'flex' ? 2 : 1);   // (the knee's joins: about a quarter circle, R more)
     }
     O.grow = g;
@@ -3178,7 +3178,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       const own = r.solidOwner && r.solidOwner[S.name], ownSolid = own && own.startsWith('solid:');
       if (job.only ? (job.only.solid ? job.only.solid !== S.name : ownSolid) : ownSolid && job.skip.has(own)) continue;
       if (S.sides) {   // (its named pairs: the side of their own outline facing `away`)
-        for (const { a, b, away, cross, both, bend, round, outside, toward, proxy, innerBend, hull } of S.sides) {
+        for (const { a, b, away, cross, both, bend, round, outside, toward, proxy, innerBend, hull, backBend, back } of S.sides) {
           // (DEBUG ONLY: the blue lines; a BENT side shapes the skin: built while its region is needed; the leg's bent sides, which no
           // skin region uses yet, are debug only)
           // (a SEGMENT's `between` pair (rig.js SEGMENTS): built always, its sides bound the segment's fill)
@@ -3226,6 +3226,14 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
               const o = Ro.outward, I0 = projector.toCamera(C0), I1 = projector.toCamera({ x: C0.x - o.x, y: C0.y - o.y, z: C0.z - o.z });
               const Wi = { x: I1.x - I0.x, y: I1.y - I0.y, z: I1.z - I0.z };
               bdOf = (E) => { const w = Math.max(0, Math.min(1, outlineFacing(E, Wi))); return (bend + (innerBend - bend) * w) * dk; };
+            }
+            // (the BACK side (rig.js THIGH_BACK, 2026-12-15): bent toward `backBend` by how much the side faces the thigh's back,
+            // weighed in 3D as the inner side is)
+            const Rb = backBend != null && back && bend && !flexed && (ringOf[a] || ringOf[b]);
+            if (Rb && ringIms[Rb.name]) {
+              const C1 = Rb.center, J0 = projector.toCamera(C1), J1 = projector.toCamera({ x: C1.x + back.x, y: C1.y + back.y, z: C1.z + back.z });
+              const Wb = { x: J1.x - J0.x, y: J1.y - J0.y, z: J1.z - J0.z }, prev = bdOf;
+              bdOf = (E) => { const w = Math.max(0, Math.min(1, outlineFacing(E, Wb))), p0 = prev(E); return p0 + (backBend * dk - p0) * w; };
             }
             // (WHICH sides wrap the patch (2026-12-04): those facing the PART'S BACK: W, in the knee's bend plane (no part along its
             // axis `clear.axis`), square to the part's axis (the pair's centers) on the knee pit's side (`clear.back`); a side takes
