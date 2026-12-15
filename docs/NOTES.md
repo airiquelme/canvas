@@ -1649,3 +1649,71 @@ cheek -> opening line still bends inward (-20); at deep flex the gluteal fold is
   (`tiltRest` 12 deg, new on `full`: the frame's tilt blends tiltRest -> tilt) turning its lower curve forward. Standing (cm):
   center 10.8 behind / 3.9 below the hip joint (was 6.2 below), rearmost 14.2, lowest 10.0 below (was 11.3), top 2.4 above.
   0.9 cm clear of the leg opening's plane standing, 1 mm at 120.
+
+### The waist's front lifts with hip flex; the opening's full front top raised (2026-12-16)
+The user: the thigh rings' sizes are key to the thickness; squish the waist once the legs are flexed, to make room. Measured at 120
+(ringRoom.mjs): the opening lay 13 deg to the thigh's axis, 11.7 cm across the thigh from the side (standing ~16), its top 10 above
+the hip with the waist's plane at 11.4: no room. Raising its front top 3.5 cm gave 15.7 cm but crossed the waist's plane by 2.8.
+Now RINGS waist `follow: { lift: WAIST_LIFT }` (0.022, 3.9 cm): the waist turns about the side axis through its back point so its
+front rises by that at full flex (smoothstep; deep flexion tips the pelvis back, the belly folds); OPENING_FULL.front up 0.565 ->
+0.585. The opening stays under the waist's plane at every flex (5.6 standing, 0.7 cm at 120); the openings' side normal keeps its
+sign. Across the thigh from the side at 120: 15.7 (was 11.7); thickness stations from the ring center 12 / 14 / 13 / 11 (were
+10 / 11 / 11 / 10). From above (pitch -58) the thigh still narrows near the hip: the opening is 14.5 cm side to side at every flex.
+Whatever is built above the waist later must follow its tilt.
+- Then (the user: from above and to the side the thigh still looks thin: we see the ring's shortest width): OPENING_FULL front and
+  back moved outward 0.007 (1.2 cm). At 120: side to side 14.5 -> 17.0 cm, the short semi-axis only 5.3 -> 5.9 cm (outward 1.8 cm
+  would give 6.1: diminishing). The LIMIT: the ring is set by its front, back and the fixed GROIN point, and at 120 the groin lies
+  almost on the front-back chord's line (its offset from the chord, mostly downward, is what the short width is made of), so moving
+  the chord sideways adds little. The next lever would be the groin end itself (the crotch line's end).
+- Then (the user: in the view where a thigh looks thinnest (pos 53.35, 258.84, 46.02, yaw 210.1, pitch -70.4, flex 120) the right
+  thigh was half the left's; keep the groin, change the rest; "do your best"): measured, the thigh's lines in their THINNEST view
+  (the ring projected on the plane square to the thigh's axis, its short width) were 5.1 cm at 120: the ring's plane lay 19 deg
+  to the thigh. The full placement may now be given by CENTER `at` and semi-diameter `b` (a = at - groin keeps the groin on the
+  ring: any ellipse through a point has a conjugate pair ending there; at and b blend linearly, the front/back form still read).
+  A coordinate search (scratchpad ringOpt.mjs) maximized that width under limits: under the waist's plane 0.5 cm, lowest no lower
+  than 12 cm under the hip, outer edge 16 - 20 cm from the midline, inner 0.4 off it, 15 cm or more across from the side, the
+  openings' normal's side part < -0.02 at 30 / 60 / 90 / 120 (unconstrained it reached 20 cm by turning past one plane: the
+  openings would cross). Result OPENING_FULL { at: [0.0549, 0.5385, 0.0134], b: [-0.0265, 0.0465, 0.0182] }: thinnest 13.7 at 120
+  (14.3 / 14.4 / 15.2 at 30 / 60 / 90, standing 14.5), across from the side 17.0, side normal -0.044 at 120 (nearly one plane,
+  as the 2026-12-14 limit had it). Cheeks clear of it by 0.9 - 3.2 cm.
+- Then (the user: with the searched ring the extra bulge made the thigh too thick; keep the curve consistent): the thigh side's
+  `back: THIGH_BACK` dropped; its bend is THIGH_BEND at every flex again. The machinery (rig.js `backBend` / `back` on both-sides,
+  illusionRender's back weight) and the THIGH_BACK constant stay, unused.
+
+### The cheek -> leg opening line continues the thigh's line (2026-12-16)
+The user: the blue line between the buttock and the thigh ring should CONTINUE the thigh's line where it meets the ring, its curve
+set to reach the buttock, not leave the ring at any angle. SOLIDS cheeks sides `cont: 'kneeAboveL' / 'kneeAboveR'` (rig.js maps
+it with the side's suffix); illusionRender `contLine`: of the thigh pair's paths (pairPaths `legOpening|kneeAbove`, oriented from
+the ring) the one whose ring end S is nearest this line's ring end (within half the ring image's long semi-axis) gives S and its
+direction there; the line leaves S straight on (that direction reversed), to an APEX X on it, then on to the cheek's outline at
+PA, where the tangent from X touches it (closed form in the cheek image's unit-circle frame, the touch nearer the bent line's own
+cheek end); the curve is the rational quadratic (PA, X, S), weight `round`, an exact conic tangent to both. X sits half the bent
+line's length from S, and never past halfway to where the continued line ENTERS the cheek's outline (it does at 120 from the
+side: the tangent from inside has none). Falls back to the bent line when: the thigh's lines are not built in this job (another
+chart job, or the thigh object KEPT by frame reuse while the torso is rebuilt: a possible pop, unseen yet), the nearest thigh
+end is too far round the ring, or S lies inside the cheek's image. Seen: 60 from the side the thigh's lower line runs smoothly
+into the buttock; 120 the corner at the ring's tip mostly gone (a small notch left).
+- Then (the user: the cheek's look depended on the old line; rework the cheeks for hip flex): measured from the side (scratchpad
+  cheekProfile.mjs) how far the cheek's outline reaches past the thigh's BACK line (the opening - kneeAbove tangent) continued:
+  +3.0 cm standing, 0.2 at 30, then BEHIND it (-1.3 / -3.3 / -4.3 at 60 / 90 / 120): the hip end read as a tube's end. Searched
+  (cheekOpt.mjs: target 2.5 past at 60 - 120, the cheek 0.5 clear of the opening's plane, side axis and side kept) CHEEK_FULL at
+  [0.0364, 0.4825, -0.0559], axes [0.037, 0.05 (the search's upper limit), 0.0276]: past by 1.1 / 2.5 / 3.1 / 1.9 at 30 / 60 / 90 /
+  120, plane clearance 0.5 - 0.6 (the limit binding). Standing unchanged (full weight 0).
+- Decided (the user, 2026-12-16): the lines TO THE WAIST (waist - cheek, the lower torso's lines up to the waist ring) stay as they
+  are until the parts above the waist are built; adjust them then, not before.
+- Then (the user: those cheeks were too big, not anatomical; the point was to get the old bottom shape FROM THE NEW LINE): REVERTED
+  the size; only the full center moved, axes as before: CHEEK_FULL at [0.0364, 0.488, -0.0419] (was [0.0364, 0.5145, -0.0489]),
+  the cheek's outline just reaching the thigh's back line continued (0.6 / 0.7 / 0.7 / 0.2 cm past at 30 / 60 / 90 / 120), 0.5 clear
+  of the opening's plane: the line runs straight on from the ring and rolls onto the cheek, the bottom about the old bent line's.
+  Lesson: keep the parts' sizes; change where they sit so the lines do the shaping.
+- Then (the user: still a bump from the cheek at every flex; and the torso vanished at NEGATIVE hip flex):
+  - Bump: the cheek protruded past the continued thigh line (0.2 - 0.7 cm). Retargeted to 0 (TOUCHING it: the line runs straight on
+    and becomes the cheek's outline, tangent): CHEEK_FULL at [0.0364, 0.4925, -0.0404]: 0.5 / 0.3 / 0.1 / -0.3 cm at 30 / 60 / 90 /
+    120 (one linear blend cannot hit 0 at every flex).
+  - Vanishing: the waist ring (follow `lift`, no `share`) fell into the backward-flex branch at deg < 0: share undefined -> NaN
+    ellipse. That branch now needs `F.share != null`; the waist stays put at a backward flex.
+- Then (the user: seen from behind, pos 48.99, 185.29, -6.34, yaw 160.2, pitch -27.4, hip flex -11, the cheek -> ring OUTER lines
+  went up past the rings (the thigh's outer line continued) and swung back down to the cheeks' tops, out past the waist - thigh
+  outline): contLine keeps the thigh's direction only while it is within CONT_FULL (30 deg) of the straight run from S to the bent
+  line's cheek end; the angle kept fades by smoothstep to 0 at CONT_NONE (60 deg; the straight run, then the conic onto the
+  cheek). Continuous in the angle. That view: the lines inside the outline; 120 from the side unchanged.

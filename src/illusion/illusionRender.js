@@ -3093,6 +3093,61 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       const Lc = sideLocal(A, B, E);
       return (Lc && back(Lc, bentSide(Lc.Al, Lc.Bl, Lc.El, bend, round, maxTurn))) || bentSide(A, B, E, bend, round, maxTurn);
     };
+    // (A LINE THAT CONTINUES ANOTHER (`cont`, 2026-12-16, the user: the cheek -> leg opening line should CONTINUE the thigh's line
+    // where it meets the ring, its curve set to reach the cheek, not leave the ring at any angle). `pts` runs from A's image (the
+    // cheek) to B's (the ring, named rb); the line `rb|cont` (the thigh's, oriented from the ring) whose ring end is nearest this
+    // line's ring end gives the start S and its direction there: this line leaves S straight on, the thigh's line continued past
+    // the ring. It ends where the bent line met A (PA), tangent to A's outline there; the curve is the rational quadratic (PA,
+    // X, S) with X where the two tangents meet, weight `round`: an exact conic, tangent to both. Null (the bent line stays) when
+    // the thigh's line is not built in this job, is too far round the ring (another side's), or the tangents meet behind an end)
+    const CONT_FULL = Math.PI / 6, CONT_NONE = Math.PI / 3;   // (contLine: the thigh's direction kept within 30 deg of the cheek, gone past 60)
+    const contLine = (pts, A, B, rb, cont, round) => {
+      const Ts = pairPaths.get(rb + '|' + cont); const LOGC = () => null;   // (each null: the bent line stays)
+      if (!Ts || !Ts.length || !pts || pts.length < 2) return LOGC('noTs');
+      const Q = pts[pts.length - 1], rB = Math.max(B.a, B.b);
+      let T = null, bd = Infinity;
+      for (const P of Ts) { if (!P || P.length < 2) continue; const d = Math.hypot(P[0].x - Q.x, P[0].y - Q.y); if (d < bd) { bd = d; T = P; } }
+      if (!T || !(bd < 0.5 * rB)) return LOGC('far ' + bd.toFixed(1) + ' ' + rB.toFixed(1));
+      const S = T[0], N = T[1];
+      let d;   // (the thigh's line's direction at S, into the thigh)
+      if (N.arc) { const c = N.arc, tt = c.t0, sg = c.t1 >= c.t0 ? 1 : -1; d = { x: sg * (-c.U.x * Math.sin(tt) + c.V.x * Math.cos(tt)), y: sg * (-c.U.y * Math.sin(tt) + c.V.y * Math.cos(tt)) }; }
+      else if (N.bez) d = { x: N.bez.x - S.x, y: N.bez.y - S.y };
+      else d = { x: N.x - S.x, y: N.y - S.y };
+      const dl = Math.hypot(d.x, d.y); if (!(dl > 1e-12)) return null;
+      let dS = { x: -d.x / dl, y: -d.y / dl };   // (continued past the ring)
+      // (only while that heads ROUGHLY TOWARD THE CHEEK (2026-12-16, the user: seen from behind at hip flex -11 the outer line went
+      // up past the ring along the thigh's outer line and swung back down, out past the waist - thigh outline): phi, the angle from
+      // the straight run S -> the bent line's cheek end to dS, is kept up to CONT_FULL, faded by smoothstep to 0 at CONT_NONE (the
+      // straight run): continuous in phi, no switch)
+      {
+        const P0 = pts[0], ux = P0.x - S.x, uy = P0.y - S.y, ul = Math.hypot(ux, uy);
+        if (ul > 1e-12) {
+          const cx = ux / ul, cy = uy / ul, phi = Math.atan2(cx * dS.y - cy * dS.x, cx * dS.x + cy * dS.y), ap = Math.abs(phi);
+          const k = ap <= CONT_FULL ? 1 : ap >= CONT_NONE ? 0 : (() => { const q = (CONT_NONE - ap) / (CONT_NONE - CONT_FULL); return q * q * (3 - 2 * q); })();
+          const ps = phi * k;
+          dS = { x: cx * Math.cos(ps) - cy * Math.sin(ps), y: cx * Math.sin(ps) + cy * Math.cos(ps) };
+        }
+      }
+      // (the APEX X on the continued line, half as far from S as the bent line's cheek end PA0; the line's cheek end PA is where
+      // the tangent from X touches A's outline (closed form, as for a circle in A's own frame), the one nearer PA0. Its tangent
+      // there runs through X, so the curve (PA, X, S) is tangent to A at PA and to the thigh's line at S)
+      // (where the continued line ENTERS A's outline, if it does (the ray in A's unit-circle frame: |q + s e|^2 = 1), the apex stays
+      // halfway before it: the tangent from a point inside A has none)
+      const ca = Math.cos(A.angle), sa = Math.sin(A.angle), toU = (P) => ({ x: ((P.x - A.center.x) * ca + (P.y - A.center.y) * sa) / A.a, y: (-(P.x - A.center.x) * sa + (P.y - A.center.y) * ca) / A.b });
+      const PA0 = pts[0], q0 = toU(S), e0 = { x: (dS.x * ca + dS.y * sa) / A.a, y: (-dS.x * sa + dS.y * ca) / A.b };
+      const qa = e0.x * e0.x + e0.y * e0.y, qb = 2 * (q0.x * e0.x + q0.y * e0.y), qc = q0.x * q0.x + q0.y * q0.y - 1, disc = qb * qb - 4 * qa * qc;
+      let sX = 0.5 * Math.hypot(PA0.x - S.x, PA0.y - S.y);
+      if (disc > 0 && qc > 0) { const sIn = (-qb - Math.sqrt(disc)) / (2 * qa); if (sIn > 0) sX = Math.min(sX, 0.5 * sIn); }
+      const X = { x: S.x + dS.x * sX, y: S.y + dS.y * sX }, pU = toU(X), px = pU.x, py = pU.y;
+      const pr = Math.hypot(px, py); if (!(pr > 1 + 1e-9)) return LOGC('inside');
+      const f0 = Math.atan2(py, px), dw = Math.acos(1 / pr);
+      let PA = null, bv = Infinity;
+      for (const f of [f0 + dw, f0 - dw]) {
+        const lx = A.a * Math.cos(f), ly = A.b * Math.sin(f), P = { x: A.center.x + lx * ca - ly * sa, y: A.center.y + lx * sa + ly * ca };
+        const dd = Math.hypot(P.x - PA0.x, P.y - PA0.y); if (dd < bv) { bv = dd; PA = P; }
+      }
+      return conicPath(PA, X, S, round);
+    };
     // (a `hull` side's line (rig.js SOLIDS core): of the pair's own two sides, the one nearest the hull edge H, bent; from A's image
     // to B's. The Debug line and the torso's fill (SEGMENTS `solid`) both take it from here, so they agree exactly)
     const hullEdgeOf = (A, B, H, bend, round) => {
@@ -3178,7 +3233,7 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
       const own = r.solidOwner && r.solidOwner[S.name], ownSolid = own && own.startsWith('solid:');
       if (job.only ? (job.only.solid ? job.only.solid !== S.name : ownSolid) : ownSolid && job.skip.has(own)) continue;
       if (S.sides) {   // (its named pairs: the side of their own outline facing `away`)
-        for (const { a, b, away, cross, both, bend, round, outside, toward, proxy, innerBend, hull, backBend, back } of S.sides) {
+        for (const { a, b, away, cross, both, bend, round, outside, toward, proxy, innerBend, hull, backBend, back, cont } of S.sides) {
           // (DEBUG ONLY: the blue lines; a BENT side shapes the skin: built while its region is needed; the leg's bent sides, which no
           // skin region uses yet, are debug only)
           // (a SEGMENT's `between` pair (rig.js SEGMENTS): built always, its sides bound the segment's fill)
@@ -3371,7 +3426,8 @@ export function buildIllusionFrame(canvas, { darkMode = false, time = 0 } = {}) 
               const Pt0 = clr && clr.patch && ringIms[clr.patch];
               const via = viaPatch(E) && (() => { let bv = -Infinity; for (const F of hullSides([Pt0, Ci])) bv = Math.max(bv, Math.cos(F.t - E.t)); return bv > 0; })();
               if (!via) {
-                const bd = bdOf(E), pts = (flexed && joinSide(a, b, A, B, E, bd)) || bentInv(A, B, E, bd, round, flexed ? FLEX_TURN : null);
+                const bd = bdOf(E), pts0 = (flexed && joinSide(a, b, A, B, E, bd)) || bentInv(A, B, E, bd, round, flexed ? FLEX_TURN : null);
+                const pts = (cont && contLine(pts0, A, B, b, cont, round)) || pts0;
                 push(pts); paths.push(pts); continue;
               }
               // (the CONTACT PATCH (rig.js CLEAR, a flat ring shared by both parts): the straight side from the knee ring to it (their
